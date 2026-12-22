@@ -1,0 +1,18 @@
+import { ArrowRight, Clock3, Globe2, Plus, ShieldCheck } from "lucide-react";
+import Link from "next/link";
+import { Button } from "@/components/ui/button";
+
+const setup = [
+  { n: "01", title: "Add a website", body: "Choose the pages you want to keep an eye on.", href: "/websites", icon: Globe2 },
+  { n: "02", title: "Choose your checks", body: "Set up visual, uptime, domain or certificate monitoring.", href: "/settings", icon: ShieldCheck },
+  { n: "03", title: "Review activity", body: "Changes and incidents will appear in your workspace.", href: "/history", icon: Clock3 },
+];
+
+export function DashboardPage() {
+  return <div>
+    <div className="mb-7 flex flex-col justify-between gap-4 sm:flex-row sm:items-end"><div><p className="mb-1 text-[11px] font-medium text-muted">Workspace overview</p><h1 className="text-[25px] font-semibold tracking-[-.04em] text-ink">Welcome to SiteSentinel</h1><p className="mt-1 text-[13px] text-muted">Your monitoring workspace starts here.</p></div><Button asChild><Link href="/websites"><Plus size={15}/> Add website</Link></Button></div>
+    <section className="rounded-xl border border-line bg-white p-5 shadow-soft sm:p-7"><div className="flex flex-col items-start justify-between gap-5 md:flex-row md:items-center"><div className="max-w-lg"><span className="mb-4 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[#e9f5f3] text-teal"><Globe2 size={19}/></span><h2 className="text-[17px] font-semibold tracking-tight">Your monitoring starts with a website</h2><p className="mt-1.5 text-[12px] leading-5 text-muted">Add a site and select the pages and checks that matter. SiteSentinel will keep your monitoring history together in one place.</p><Button asChild className="mt-4"><Link href="/websites">Add your first website <ArrowRight size={14}/></Link></Button></div><div className="flex w-full max-w-[410px] items-center justify-center rounded-xl border border-dashed border-[#cddbdc] bg-[#f7faf9] p-8 md:min-h-[188px]"><div className="text-center"><div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full border border-[#dcebe8] bg-white text-teal"><ShieldCheck size={21}/></div><p className="text-xs font-semibold">A clearer view of every change</p><p className="mt-1 text-[11px] text-muted">Website activity will show here after setup</p></div></div></div></section>
+    <section className="mt-7"><div className="mb-3 flex items-end justify-between"><div><h2 className="text-sm font-semibold">Getting started</h2><p className="mt-0.5 text-[11px] text-muted">Three steps to prepare your workspace</p></div><span className="text-[10px] text-muted">0 of 3 complete</span></div><div className="grid gap-3 md:grid-cols-3">{setup.map(item=>{const Icon=item.icon;return <Link href={item.href} key={item.n} className="group rounded-xl border border-line bg-white p-4 shadow-soft transition-colors hover:border-[#b9d6d2]"><div className="mb-5 flex items-center justify-between"><span className="text-[10px] font-semibold tracking-widest text-slate-400">{item.n}</span><span className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-50 text-[#647487] group-hover:bg-[#e9f5f3] group-hover:text-teal"><Icon size={16}/></span></div><h3 className="text-xs font-semibold">{item.title}</h3><p className="mt-1 text-[11px] leading-4 text-muted">{item.body}</p></Link>})}</div></section>
+    <div className="mt-6 flex items-start gap-2.5 rounded-lg border border-[#e6ecef] bg-white/70 px-3.5 py-3 text-[10px] leading-4 text-muted"><ShieldCheck size={14} className="mt-0.5 shrink-0 text-teal"/><p>This workspace is a project foundation. No websites have been added, and no monitoring checks have run yet.</p></div>
+  </div>;
+}

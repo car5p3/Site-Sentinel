@@ -1,0 +1,1 @@
+{ "extends": "../../tsconfig.base.json", "compilerOptions": { "module": "commonjs", "noEmit": true, "rootDir": "src" }, "include": ["src/**/*.ts"] }

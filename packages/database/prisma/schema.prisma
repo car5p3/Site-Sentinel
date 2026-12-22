@@ -1,0 +1,743 @@
+generator client {
+  provider               = "prisma-client"
+  output                 = "../src/generated/prisma"
+  moduleFormat           = "cjs"
+  generatedFileExtension = "ts"
+  importFileExtension    = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum MembershipRole {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+
+  @@map("membership_role")
+}
+
+enum UserRole {
+  USER
+  ADMIN
+
+  @@map("user_role")
+}
+
+enum WebsiteStatus {
+  ACTIVE
+  PAUSED
+  ARCHIVED
+
+  @@map("website_status")
+}
+
+enum BaselineStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  SUPERSEDED
+
+  @@map("baseline_status")
+}
+
+enum ComparisonResult {
+  // Legacy values remain valid so existing rows are preserved by this forward-only migration.
+  NO_CHANGE
+  CHANGES_DETECTED
+  ERROR
+  NO_BASELINE
+  UNCHANGED
+  WITHIN_TOLERANCE
+  CHANGED
+  SIZE_MISMATCH
+  COMPARISON_FAILED
+
+  @@map("comparison_result")
+}
+
+enum CheckStatus {
+  SUCCESS
+  FAILURE
+  ERROR
+
+  @@map("check_status")
+}
+
+enum DomainLookupSource {
+  RDAP
+  WHOIS
+
+  @@map("domain_lookup_source")
+}
+
+enum IncidentType {
+  UPTIME
+  VISUAL
+  DOMAIN
+  CERTIFICATE
+
+  @@map("incident_type")
+}
+
+enum IncidentSeverity {
+  INFO
+  WARNING
+  CRITICAL
+
+  @@map("incident_severity")
+}
+
+enum IncidentStatus {
+  OPEN
+  ACKNOWLEDGED
+  RESOLVED
+
+  @@map("incident_status")
+}
+
+enum NotificationProvider {
+  EMAIL
+  SLACK
+  DISCORD
+  WEBHOOK
+
+  @@map("notification_provider")
+}
+
+enum DeliveryStatus {
+  PENDING
+  SENT
+  FAILED
+
+  @@map("delivery_status")
+}
+
+enum MonitoringJobType {
+  VISUAL
+  UPTIME
+  DOMAIN
+  CERTIFICATE
+
+  @@map("monitoring_job_type")
+}
+
+enum MonitoringJobStatus {
+  QUEUED
+  ACTIVE
+  COMPLETED
+  FAILED
+  CANCELLED
+
+  @@map("monitoring_job_status")
+}
+
+enum ScreenshotPurpose {
+  ORDINARY
+  BASELINE
+  DIFFERENCE
+  TEMPORARY
+
+  @@map("screenshot_purpose")
+}
+
+enum StorageReservationStatus {
+  RESERVED
+  COMMITTED
+  RELEASED
+  ORPHANED
+
+  @@map("storage_reservation_status")
+}
+
+model User {
+  id                     String                @id @default(uuid()) @db.Uuid
+  email                  String                @unique @db.VarChar(320)
+  displayName            String                @map("display_name") @db.VarChar(160)
+  passwordHash           String?               @map("password_hash") @db.VarChar(255)
+  role                   UserRole              @default(USER)
+  termsAcceptedAt        DateTime?             @map("terms_accepted_at") @db.Timestamptz(6)
+  passwordResetTokenHash String?               @unique @map("password_reset_token_hash") @db.Char(64)
+  passwordResetExpiresAt DateTime?             @map("password_reset_expires_at") @db.Timestamptz(6)
+  emailVerifiedAt        DateTime?             @map("email_verified_at") @db.Timestamptz(6)
+  disabledAt             DateTime?             @map("disabled_at") @db.Timestamptz(6)
+  createdAt              DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime              @updatedAt @map("updated_at") @db.Timestamptz(6)
+  sessions               Session[]
+  memberships            WorkspaceMembership[]
+  websitesCreated        Website[]             @relation("WebsiteCreator")
+  baselinesApproved      Baseline[]            @relation("BaselineApprover")
+  screenshotsCreated     Screenshot[]          @relation("ScreenshotCreator")
+  channelsCreated        NotificationChannel[] @relation("ChannelCreator")
+  monitoringJobsRequested MonitoringJob[]       @relation("MonitoringJobRequester")
+  auditLogs              AuditLog[]
+
+  @@map("users")
+}
+
+model Session {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash") @db.VarChar(128)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
+  lastSeenAt DateTime? @map("last_seen_at") @db.Timestamptz(6)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(6)
+  ipAddress  String?   @map("ip_address") @db.VarChar(64)
+  userAgent  String?   @map("user_agent") @db.VarChar(512)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model Workspace {
+  id                     String                 @id @default(uuid()) @db.Uuid
+  name                   String                 @db.VarChar(160)
+  slug                   String                 @unique @db.VarChar(80)
+  createdAt              DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+  memberships            WorkspaceMembership[]
+  websites               Website[]
+  maintenanceWindows     MaintenanceWindow[]
+  incidents              Incident[]
+  notificationChannels   NotificationChannel[]
+  notificationDeliveries NotificationDelivery[]
+  monitoringJobs         MonitoringJob[]
+  auditLogs              AuditLog[]
+
+  @@map("workspaces")
+}
+
+model WorkspaceMembership {
+  workspaceId String         @map("workspace_id") @db.Uuid
+  userId      String         @map("user_id") @db.Uuid
+  role        MembershipRole @default(MEMBER)
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+  workspace   Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([workspaceId, userId])
+  @@index([userId, role])
+  @@map("workspace_memberships")
+}
+
+model Website {
+  id                           String              @id @default(uuid()) @db.Uuid
+  workspaceId                  String              @map("workspace_id") @db.Uuid
+  createdById                  String?             @map("created_by_id") @db.Uuid
+  name                         String              @db.VarChar(160)
+  rootUrl                      String              @map("root_url") @db.VarChar(2048)
+  normalizedHost               String              @map("normalized_host") @db.VarChar(253)
+  description                  String?             @db.Text
+  authorizationRecord          String?             @map("authorization_record") @db.VarChar(512)
+  authorizationAcknowledgedAt  DateTime?           @map("authorization_acknowledged_at") @db.Timestamptz(6)
+  status                       WebsiteStatus       @default(ACTIVE)
+  monitoringTimezone           String              @default("UTC") @map("monitoring_timezone") @db.VarChar(64)
+  domainMonitoringEnabled      Boolean             @default(false) @map("domain_monitoring_enabled")
+  domainIntervalMinutes        Int                 @default(1440) @map("domain_interval_minutes")
+  certificateMonitoringEnabled Boolean             @default(false) @map("certificate_monitoring_enabled")
+  certificateIntervalMinutes   Int                 @default(1440) @map("certificate_interval_minutes")
+  notifyDomainExpiry           Boolean             @default(true) @map("notify_domain_expiry")
+  notifyCertificateExpiry      Boolean             @default(true) @map("notify_certificate_expiry")
+  createdAt                    DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                    DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6)
+  workspace                    Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdBy                    User?               @relation("WebsiteCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  pages                        WebsitePage[]
+  monitoringJobs               MonitoringJob[]
+  uptimeChecks                 UptimeCheck[]
+  domainChecks                 DomainCheck[]
+  certificateChecks            CertificateCheck[]
+  maintenanceWindows           MaintenanceWindow[]
+  incidents                    Incident[]
+  screenshots                  Screenshot[]
+  visualComparisons            VisualComparison[]
+  storageReservations          StorageReservation[]
+  orphanedStorageObjects       OrphanedStorageObject[]
+  storageQuotaBytes            BigInt              @default(5368709120) @map("storage_quota_bytes")
+
+  @@unique([workspaceId, rootUrl])
+  @@index([workspaceId, status])
+  @@index([workspaceId, normalizedHost])
+  @@map("websites")
+}
+
+model WebsitePage {
+  id                 String              @id @default(uuid()) @db.Uuid
+  websiteId          String              @map("website_id") @db.Uuid
+  name               String              @db.VarChar(160)
+  url                String              @db.VarChar(2048)
+  normalizedUrl      String              @map("normalized_url") @db.VarChar(2048)
+  enabled            Boolean             @default(true)
+  sortOrder          Int                 @default(0) @map("sort_order")
+  createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6)
+  website            Website             @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  monitorConfig      MonitorConfig?
+  ignoreRegions      IgnoreRegion[]
+  screenshots        Screenshot[]
+  baselines          Baseline[]
+  visualComparisons  VisualComparison[]
+  uptimeChecks       UptimeCheck[]
+  monitoringJobs     MonitoringJob[]
+  maintenanceWindows MaintenanceWindow[]
+  incidents          Incident[]
+
+  @@unique([websiteId, normalizedUrl])
+  @@unique([id, websiteId])
+  @@index([websiteId, enabled, sortOrder])
+  @@map("website_pages")
+}
+
+model Viewport {
+  id                String                  @id @default(uuid()) @db.Uuid
+  key               String                  @unique @db.VarChar(80)
+  name              String                  @db.VarChar(120)
+  width             Int
+  height            Int
+  deviceScaleFactor Float                   @default(1) @map("device_scale_factor")
+  isMobile          Boolean                 @default(false) @map("is_mobile")
+  hasTouch          Boolean                 @default(false) @map("has_touch")
+  isBuiltIn         Boolean                 @default(false) @map("is_built_in")
+  createdAt         DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime                @updatedAt @map("updated_at") @db.Timestamptz(6)
+  monitorConfigs    MonitorConfigViewport[]
+  ignoreRegions     IgnoreRegion[]
+  screenshots       Screenshot[]
+  baselines         Baseline[]
+  visualComparisons VisualComparison[]
+
+  @@index([isBuiltIn, key])
+  @@map("viewports")
+}
+
+model MonitorConfig {
+  id                     String                  @id @default(uuid()) @db.Uuid
+  websitePageId          String                  @unique @map("website_page_id") @db.Uuid
+  visualEnabled          Boolean                 @default(true) @map("enabled")
+  visualIntervalMinutes  Int                     @default(60) @map("interval_minutes")
+  uptimeEnabled          Boolean                 @default(false) @map("uptime_enabled")
+  uptimeIntervalMinutes  Int                     @default(5) @map("uptime_interval_minutes")
+  keywordEnabled         Boolean                 @default(false) @map("keyword_enabled")
+  keywordIntervalMinutes Int                     @default(5) @map("keyword_interval_minutes")
+  captureConfigHash      String                  @map("capture_config_hash") @db.VarChar(64)
+  fullPage               Boolean                 @default(true) @map("full_page")
+  waitUntil              String                  @default("networkidle") @map("wait_until") @db.VarChar(32)
+  timeoutMs              Int                     @default(30000) @map("timeout_ms")
+  pixelThreshold         Float                   @default(0.1) @map("pixel_threshold")
+  diffThreshold          Float                   @default(0.005) @map("diff_threshold")
+  readinessSelector      String?                 @map("readiness_selector") @db.VarChar(1024)
+  consentBannerSelectors String[]                @default([]) @map("consent_banner_selectors")
+  expectedStatusCodes    Int[]                   @default([200]) @map("expected_status_codes")
+  requiredKeywords       String[]                @default([]) @map("required_keywords")
+  notifyVisualChanges    Boolean                 @default(true) @map("notify_visual_changes")
+  notifyUptimeIncidents  Boolean                 @default(true) @map("notify_uptime_incidents")
+  notifyKeywordFailures  Boolean                 @default(true) @map("notify_keyword_failures")
+  createdAt              DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime                @updatedAt @map("updated_at") @db.Timestamptz(6)
+  websitePage            WebsitePage             @relation(fields: [websitePageId], references: [id], onDelete: Cascade)
+  viewports              MonitorConfigViewport[]
+
+  @@index([visualEnabled, visualIntervalMinutes])
+  @@index([uptimeEnabled, uptimeIntervalMinutes])
+  @@index([keywordEnabled, keywordIntervalMinutes])
+  @@map("monitor_configs")
+}
+
+model MonitorConfigViewport {
+  monitorConfigId String        @map("monitor_config_id") @db.Uuid
+  viewportId      String        @map("viewport_id") @db.Uuid
+  createdAt       DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  monitorConfig   MonitorConfig @relation(fields: [monitorConfigId], references: [id], onDelete: Cascade)
+  viewport        Viewport      @relation(fields: [viewportId], references: [id], onDelete: Restrict)
+
+  @@id([monitorConfigId, viewportId])
+  @@index([viewportId])
+  @@map("monitor_config_viewports")
+}
+
+model IgnoreRegion {
+  id            String      @id @default(uuid()) @db.Uuid
+  websitePageId String      @map("website_page_id") @db.Uuid
+  viewportId    String?     @map("viewport_id") @db.Uuid
+  name          String      @db.VarChar(120)
+  selector      String?     @db.VarChar(1024)
+  x             Int?
+  y             Int?
+  width         Int?
+  height        Int?
+  enabled       Boolean     @default(true)
+  createdAt     DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+  websitePage   WebsitePage @relation(fields: [websitePageId], references: [id], onDelete: Cascade)
+  viewport      Viewport?   @relation(fields: [viewportId], references: [id], onDelete: SetNull)
+
+  @@index([websitePageId, enabled])
+  @@index([viewportId])
+  @@map("ignore_regions")
+}
+
+model Screenshot {
+  id                String             @id @default(uuid()) @db.Uuid
+  websiteId         String             @map("website_id") @db.Uuid
+  websitePageId     String             @map("website_page_id") @db.Uuid
+  viewportId        String             @map("viewport_id") @db.Uuid
+  createdById       String?            @map("created_by_id") @db.Uuid
+  monitoringJobId   String?            @map("monitoring_job_id") @db.Uuid
+  storageKey        String             @unique @map("storage_key") @db.VarChar(1024)
+  purpose           ScreenshotPurpose  @default(ORDINARY)
+  contentType       String             @default("image/png") @map("content_type") @db.VarChar(128)
+  sha256            String             @db.Char(64)
+  byteSize          BigInt             @map("byte_size")
+  width             Int
+  height            Int
+  maskedRegions     Json?              @map("masked_regions") @db.JsonB
+  capturedAt        DateTime           @default(now()) @map("captured_at") @db.Timestamptz(6)
+  storageDeletedAt  DateTime?          @map("storage_deleted_at") @db.Timestamptz(6)
+  createdAt         DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  website           Website            @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  websitePage       WebsitePage        @relation(fields: [websitePageId, websiteId], references: [id, websiteId], onDelete: Cascade)
+  createdBy         User?              @relation("ScreenshotCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  viewport          Viewport           @relation(fields: [viewportId], references: [id], onDelete: Restrict)
+  monitoringJob     MonitoringJob?     @relation(fields: [monitoringJobId], references: [id], onDelete: SetNull)
+  baseline          Baseline?          @relation("BaselineScreenshot")
+  actualComparisons VisualComparison[] @relation("ActualScreenshot")
+  diffComparisons   VisualComparison[] @relation("DiffScreenshot")
+  overlayComparisons VisualComparison[] @relation("OverlayScreenshot")
+  reservation       StorageReservation?
+
+  @@unique([id, websitePageId, viewportId])
+  @@index([websiteId, purpose, capturedAt(sort: Desc)])
+  @@index([websitePageId, viewportId, capturedAt(sort: Desc)])
+  @@index([purpose, storageDeletedAt, capturedAt])
+  @@index([createdById])
+  @@index([monitoringJobId])
+    @@unique([monitoringJobId, websitePageId, viewportId])
+  @@map("screenshots")
+}
+
+model StorageReservation {
+  id          String                   @id @default(uuid()) @db.Uuid
+  websiteId   String                   @map("website_id") @db.Uuid
+  screenshotId String?                 @unique @map("screenshot_id") @db.Uuid
+  storageKey  String                   @unique @map("storage_key") @db.VarChar(1024)
+  byteSize    BigInt                   @map("byte_size")
+  status      StorageReservationStatus @default(RESERVED)
+  expiresAt   DateTime                 @map("expires_at") @db.Timestamptz(6)
+  createdAt   DateTime                 @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime                 @updatedAt @map("updated_at") @db.Timestamptz(6)
+  website     Website                  @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  screenshot  Screenshot?              @relation(fields: [screenshotId], references: [id], onDelete: SetNull)
+
+  @@index([websiteId, status, expiresAt])
+  @@map("storage_reservations")
+}
+
+model OrphanedStorageObject {
+  id          String    @id @default(uuid()) @db.Uuid
+  websiteId   String?   @map("website_id") @db.Uuid
+  storageKey  String    @unique @map("storage_key") @db.VarChar(1024)
+  byteSize    BigInt    @map("byte_size")
+  reason      String    @db.VarChar(255)
+  attemptCount Int      @default(0) @map("attempt_count")
+  lastError   String?   @map("last_error") @db.VarChar(1000)
+  nextAttemptAt DateTime @default(now()) @map("next_attempt_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  website     Website?  @relation(fields: [websiteId], references: [id], onDelete: SetNull)
+
+  @@index([websiteId, nextAttemptAt])
+  @@index([nextAttemptAt])
+  @@map("orphaned_storage_objects")
+}
+
+model Baseline {
+  id                String             @id @default(uuid()) @db.Uuid
+  websitePageId     String             @map("website_page_id") @db.Uuid
+  viewportId        String             @map("viewport_id") @db.Uuid
+  screenshotId      String             @unique @map("screenshot_id") @db.Uuid
+  captureConfigHash String             @map("capture_config_hash") @db.VarChar(64)
+  version           Int
+  status            BaselineStatus     @default(PENDING)
+  approvedById      String?            @map("approved_by_id") @db.Uuid
+  approvedAt        DateTime?          @map("approved_at") @db.Timestamptz(6)
+  rejectionReason   String?            @map("rejection_reason") @db.VarChar(1000)
+  createdAt         DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+  websitePage       WebsitePage        @relation(fields: [websitePageId], references: [id], onDelete: Cascade)
+  viewport          Viewport           @relation(fields: [viewportId], references: [id], onDelete: Restrict)
+  screenshot        Screenshot         @relation("BaselineScreenshot", fields: [screenshotId, websitePageId, viewportId], references: [id, websitePageId, viewportId], onDelete: Cascade)
+  approvedBy        User?              @relation("BaselineApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  comparisons       VisualComparison[]
+
+  @@unique([websitePageId, viewportId, version])
+  @@unique([screenshotId, websitePageId, viewportId])
+  @@index([websitePageId, viewportId, status, createdAt(sort: Desc)])
+  @@index([approvedById])
+  @@map("baselines")
+}
+
+model VisualComparison {
+  id                 String           @id @default(uuid()) @db.Uuid
+  websiteId          String           @map("website_id") @db.Uuid
+  websitePageId      String           @map("website_page_id") @db.Uuid
+  viewportId         String           @map("viewport_id") @db.Uuid
+  monitoringJobId    String?          @map("monitoring_job_id") @db.Uuid
+  baselineId         String?          @map("baseline_id") @db.Uuid
+  actualScreenshotId String           @map("actual_screenshot_id") @db.Uuid
+  diffScreenshotId   String?          @map("diff_screenshot_id") @db.Uuid
+  overlayScreenshotId String?         @map("overlay_screenshot_id") @db.Uuid
+  result             ComparisonResult
+  totalPixels        BigInt?          @map("total_pixels")
+  comparedPixels     BigInt?          @map("compared_pixels")
+  ignoredPixels      BigInt?          @map("ignored_pixels")
+  changedPixels      BigInt?          @map("changed_pixels")
+  changedRatio       Float?           @map("changed_ratio")
+  changePercentage   Float?           @map("change_percentage")
+  pixelThreshold     Float            @default(0.1) @map("pixel_threshold")
+  alertThresholdPercent Float         @default(0.5) @map("alert_threshold_percent")
+  comparisonDurationMs Int            @default(0) @map("comparison_duration_ms")
+  boundingBoxes      Json?            @map("bounding_boxes") @db.JsonB
+  boundingBoxesTruncated Boolean      @default(false) @map("bounding_boxes_truncated")
+  summary            Json?            @db.JsonB
+  errorCode          String?          @map("error_code") @db.VarChar(120)
+  errorSummary       String?          @map("error_summary") @db.VarChar(1000)
+  completedAt        DateTime         @default(now()) @map("completed_at") @db.Timestamptz(6)
+  createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  website            Website          @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  websitePage        WebsitePage      @relation(fields: [websitePageId, websiteId], references: [id, websiteId], onDelete: Cascade)
+  viewport           Viewport         @relation(fields: [viewportId], references: [id], onDelete: Restrict)
+  monitoringJob      MonitoringJob?   @relation(fields: [monitoringJobId], references: [id], onDelete: SetNull)
+  baseline           Baseline?        @relation(fields: [baselineId], references: [id], onDelete: SetNull)
+  actualScreenshot   Screenshot       @relation("ActualScreenshot", fields: [actualScreenshotId, websitePageId, viewportId], references: [id, websitePageId, viewportId], onDelete: Cascade)
+  diffScreenshot     Screenshot?      @relation("DiffScreenshot", fields: [diffScreenshotId], references: [id], onDelete: SetNull)
+  overlayScreenshot  Screenshot?      @relation("OverlayScreenshot", fields: [overlayScreenshotId], references: [id], onDelete: SetNull)
+
+  @@unique([monitoringJobId, actualScreenshotId])
+  @@index([websiteId, completedAt(sort: Desc)])
+  @@index([websitePageId, viewportId, completedAt(sort: Desc)])
+  @@index([monitoringJobId])
+  @@index([baselineId])
+  @@map("visual_comparisons")
+}
+
+model UptimeCheck {
+  id              String         @id @default(uuid()) @db.Uuid
+  websiteId       String         @map("website_id") @db.Uuid
+  websitePageId   String?        @map("website_page_id") @db.Uuid
+  monitoringJobId String?        @map("monitoring_job_id") @db.Uuid
+  status          CheckStatus
+  httpStatusCode  Int?           @map("http_status_code")
+  responseTimeMs  Int?           @map("response_time_ms")
+  keywordMatched  Boolean?       @map("keyword_matched")
+  errorCode       String?        @map("error_code") @db.VarChar(120)
+  checkedAt       DateTime       @default(now()) @map("checked_at") @db.Timestamptz(6)
+  website         Website        @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  websitePage     WebsitePage?   @relation(fields: [websitePageId], references: [id], onDelete: SetNull)
+  monitoringJob   MonitoringJob? @relation(fields: [monitoringJobId], references: [id], onDelete: SetNull)
+
+  @@index([websiteId, checkedAt(sort: Desc)])
+  @@index([websitePageId, checkedAt(sort: Desc)])
+  @@index([monitoringJobId])
+  @@map("uptime_checks")
+}
+
+model DomainCheck {
+  id              String             @id @default(uuid()) @db.Uuid
+  websiteId       String             @map("website_id") @db.Uuid
+  monitoringJobId String?            @map("monitoring_job_id") @db.Uuid
+  domain          String             @db.VarChar(253)
+  lookupSource    DomainLookupSource @map("lookup_source")
+  status          CheckStatus
+  registrar       String?            @db.VarChar(255)
+  registeredAt    DateTime?          @map("registered_at") @db.Timestamptz(6)
+  expiresAt       DateTime?          @map("expires_at") @db.Timestamptz(6)
+  errorCode       String?            @map("error_code") @db.VarChar(120)
+  checkedAt       DateTime           @default(now()) @map("checked_at") @db.Timestamptz(6)
+  website         Website            @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  monitoringJob   MonitoringJob?     @relation(fields: [monitoringJobId], references: [id], onDelete: SetNull)
+
+  @@index([websiteId, checkedAt(sort: Desc)])
+  @@index([domain, expiresAt])
+  @@index([monitoringJobId])
+  @@map("domain_checks")
+}
+
+model CertificateCheck {
+  id              String         @id @default(uuid()) @db.Uuid
+  websiteId       String         @map("website_id") @db.Uuid
+  monitoringJobId String?        @map("monitoring_job_id") @db.Uuid
+  hostname        String         @db.VarChar(253)
+  status          CheckStatus
+  issuer          String?        @db.VarChar(512)
+  serialNumber    String?        @map("serial_number") @db.VarChar(255)
+  notBefore       DateTime?      @map("not_before") @db.Timestamptz(6)
+  notAfter        DateTime?      @map("not_after") @db.Timestamptz(6)
+  errorCode       String?        @map("error_code") @db.VarChar(120)
+  checkedAt       DateTime       @default(now()) @map("checked_at") @db.Timestamptz(6)
+  website         Website        @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  monitoringJob   MonitoringJob? @relation(fields: [monitoringJobId], references: [id], onDelete: SetNull)
+
+  @@index([websiteId, checkedAt(sort: Desc)])
+  @@index([hostname, notAfter])
+  @@index([monitoringJobId])
+  @@map("certificate_checks")
+}
+
+model MaintenanceWindow {
+  id            String       @id @default(uuid()) @db.Uuid
+  workspaceId   String       @map("workspace_id") @db.Uuid
+  websiteId     String?      @map("website_id") @db.Uuid
+  websitePageId String?      @map("website_page_id") @db.Uuid
+  name          String       @db.VarChar(160)
+  startsAt      DateTime     @map("starts_at") @db.Timestamptz(6)
+  endsAt        DateTime     @map("ends_at") @db.Timestamptz(6)
+  timezone      String       @default("UTC") @db.VarChar(64)
+  recurrence    String?      @db.VarChar(512)
+  enabled       Boolean      @default(true)
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+  workspace     Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  website       Website?     @relation(fields: [websiteId], references: [id], onDelete: SetNull)
+  websitePage   WebsitePage? @relation(fields: [websitePageId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, enabled, startsAt, endsAt])
+  @@index([websiteId, startsAt, endsAt])
+  @@index([websitePageId, startsAt, endsAt])
+  @@map("maintenance_windows")
+}
+
+model Incident {
+  id             String                 @id @default(uuid()) @db.Uuid
+  workspaceId    String                 @map("workspace_id") @db.Uuid
+  websiteId      String                 @map("website_id") @db.Uuid
+  websitePageId  String?                @map("website_page_id") @db.Uuid
+  type           IncidentType
+  severity       IncidentSeverity       @default(WARNING)
+  status         IncidentStatus         @default(OPEN)
+  title          String                 @db.VarChar(240)
+  details        String?                @db.Text
+  detectedAt     DateTime               @default(now()) @map("detected_at") @db.Timestamptz(6)
+  acknowledgedAt DateTime?              @map("acknowledged_at") @db.Timestamptz(6)
+  resolvedAt     DateTime?              @map("resolved_at") @db.Timestamptz(6)
+  createdAt      DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+  workspace      Workspace              @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  website        Website                @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  websitePage    WebsitePage?           @relation(fields: [websitePageId], references: [id], onDelete: SetNull)
+  deliveries     NotificationDelivery[]
+
+  @@index([workspaceId, status, detectedAt(sort: Desc)])
+  @@index([websiteId, status, detectedAt(sort: Desc)])
+  @@index([websitePageId, detectedAt(sort: Desc)])
+  @@map("incidents")
+}
+
+model NotificationChannel {
+  id               String                 @id @default(uuid()) @db.Uuid
+  workspaceId      String                 @map("workspace_id") @db.Uuid
+  createdById      String?                @map("created_by_id") @db.Uuid
+  name             String                 @db.VarChar(160)
+  provider         NotificationProvider
+  enabled          Boolean                @default(true)
+  configCiphertext String                 @map("config_ciphertext") @db.Text
+  createdAt        DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+  workspace        Workspace              @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  createdBy        User?                  @relation("ChannelCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  deliveries       NotificationDelivery[]
+
+  @@unique([workspaceId, name])
+  @@index([workspaceId, enabled, provider])
+  @@map("notification_channels")
+}
+
+model NotificationDelivery {
+  id                    String               @id @default(uuid()) @db.Uuid
+  workspaceId           String               @map("workspace_id") @db.Uuid
+  notificationChannelId String?              @map("notification_channel_id") @db.Uuid
+  incidentId            String?              @map("incident_id") @db.Uuid
+  monitoringJobId       String?              @map("monitoring_job_id") @db.Uuid
+  status                DeliveryStatus       @default(PENDING)
+  attemptCount          Int                  @default(0) @map("attempt_count")
+  nextAttemptAt         DateTime?            @map("next_attempt_at") @db.Timestamptz(6)
+  sentAt                DateTime?            @map("sent_at") @db.Timestamptz(6)
+  responseCode          Int?                 @map("response_code")
+  errorCode             String?              @map("error_code") @db.VarChar(120)
+  createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime             @updatedAt @map("updated_at") @db.Timestamptz(6)
+  workspace             Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  notificationChannel   NotificationChannel? @relation(fields: [notificationChannelId], references: [id], onDelete: SetNull)
+  incident              Incident?            @relation(fields: [incidentId], references: [id], onDelete: SetNull)
+  monitoringJob         MonitoringJob?       @relation(fields: [monitoringJobId], references: [id], onDelete: SetNull)
+
+  @@index([status, nextAttemptAt])
+  @@index([workspaceId, createdAt(sort: Desc)])
+  @@index([notificationChannelId, createdAt(sort: Desc)])
+  @@map("notification_deliveries")
+}
+
+model MonitoringJob {
+  id                     String                 @id @default(uuid()) @db.Uuid
+  workspaceId            String                 @map("workspace_id") @db.Uuid
+  websiteId              String                 @map("website_id") @db.Uuid
+  websitePageId          String?                @map("website_page_id") @db.Uuid
+  type                   MonitoringJobType
+  status                 MonitoringJobStatus    @default(QUEUED)
+  queueName              String                 @default("monitoring") @map("queue_name") @db.VarChar(120)
+  dedupeKey              String?                @map("dedupe_key") @db.VarChar(255)
+  scheduledFor           DateTime               @map("scheduled_for") @db.Timestamptz(6)
+  startedAt              DateTime?              @map("started_at") @db.Timestamptz(6)
+  finishedAt             DateTime?              @map("finished_at") @db.Timestamptz(6)
+  attemptCount           Int                    @default(0) @map("attempt_count")
+  maxAttempts            Int                    @default(5) @map("max_attempts")
+  errorCode              String?                @map("error_code") @db.VarChar(120)
+  errorSummary           String?                @map("error_summary") @db.VarChar(1000)
+  requestedById          String?                @map("requested_by_id") @db.Uuid
+  captureConfig          Json?                  @map("capture_config") @db.JsonB
+  durationMs             Int?                   @map("duration_ms")
+  createdAt              DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+  workspace              Workspace              @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  website                Website                @relation(fields: [websiteId], references: [id], onDelete: Cascade)
+  websitePage            WebsitePage?           @relation(fields: [websitePageId], references: [id], onDelete: SetNull)
+  requestedBy            User?                  @relation("MonitoringJobRequester", fields: [requestedById], references: [id], onDelete: SetNull)
+  screenshots            Screenshot[]
+  visualComparisons      VisualComparison[]
+  uptimeChecks           UptimeCheck[]
+  domainChecks           DomainCheck[]
+  certificateChecks      CertificateCheck[]
+  notificationDeliveries NotificationDelivery[]
+
+  @@unique([queueName, dedupeKey])
+  @@index([status, scheduledFor])
+  @@index([workspaceId, status, scheduledFor])
+  @@index([websiteId, type, scheduledFor(sort: Desc)])
+  @@index([requestedById, createdAt(sort: Desc)])
+  @@map("monitoring_jobs")
+}
+
+model AuditLog {
+  id          String     @id @default(uuid()) @db.Uuid
+  workspaceId String?    @map("workspace_id") @db.Uuid
+  actorId     String?    @map("actor_id") @db.Uuid
+  action      String     @db.VarChar(120)
+  targetType  String?    @map("target_type") @db.VarChar(120)
+  targetId    String?    @map("target_id") @db.VarChar(128)
+  ipAddress   String?    @map("ip_address") @db.VarChar(64)
+  userAgent   String?    @map("user_agent") @db.VarChar(512)
+  details     Json?      @db.JsonB
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  workspace   Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  actor       User?      @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([workspaceId, createdAt(sort: Desc)])
+  @@index([actorId, createdAt(sort: Desc)])
+  @@index([targetType, targetId, createdAt(sort: Desc)])
+  @@map("audit_logs")
+}

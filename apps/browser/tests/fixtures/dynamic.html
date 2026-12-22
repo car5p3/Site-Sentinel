@@ -1,0 +1,5 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>SiteSentinel dynamic fixture</title><style>
+body{margin:0;font:20px Arial,sans-serif;background:#fff;color:#17324d}main{padding:32px}#moving{width:48px;height:48px;background:#16a394;animation:slide 2s infinite alternate}@keyframes slide{from{transform:translateX(0)}to{transform:translateX(80px)}}#consent{position:fixed;right:12px;bottom:12px;padding:12px;background:#ffde8b}
+</style></head>
+<body><main><h1>Dynamic fixture</h1><p id="clock" class="live-timer">initial time</p><div id="moving"></div><aside id="consent">Consent notice</aside></main><script>const clock=document.querySelector('#clock');setInterval(()=>{clock.textContent=new Date().toISOString()},20)</script></body></html>

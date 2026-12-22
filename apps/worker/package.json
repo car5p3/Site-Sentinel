@@ -1,0 +1,33 @@
+{
+  "name": "@sitesentinel/worker",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "nest build",
+    "start": "node dist/main.js",
+    "start:dev": "nest start --watch",
+    "test": "jest --config jest.config.ts --runInBand",
+    "lint": "eslint src test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@nestjs/common": "11.2.14",
+    "@nestjs/config": "4.0.4",
+    "@nestjs/core": "11.2.14",
+    "@sitesentinel/database": "0.1.0",
+    "@sitesentinel/visual-comparison": "0.1.0",
+    "bullmq": "6.9.0",
+    "ioredis": "6.2.0",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2"
+  },
+  "devDependencies": {
+    "@types/jest": "30.0.0",
+    "@nestjs/cli": "11.0.24",
+    "@nestjs/schematics": "11.1.0",
+    "@types/node": "22.15.30",
+    "jest": "30.5.2",
+    "ts-jest": "29.4.15",
+    "typescript": "5.9.3"
+  }
+}

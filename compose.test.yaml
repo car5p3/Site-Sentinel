@@ -1,0 +1,88 @@
+name: sitesentinel-test
+
+services:
+  postgres:
+    image: postgres:18.7-alpine3.25
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${TEST_POSTGRES_DB:?Set TEST_POSTGRES_DB in .env.test}
+      POSTGRES_USER: ${TEST_POSTGRES_USER:?Set TEST_POSTGRES_USER in .env.test}
+      POSTGRES_PASSWORD: ${TEST_POSTGRES_PASSWORD:?Set TEST_POSTGRES_PASSWORD in .env.test}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - test-postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - test-backend
+
+  redis:
+    image: redis:8.6.10-alpine3.23
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${TEST_REDIS_PASSWORD:?Set TEST_REDIS_PASSWORD in .env.test}
+      REDIS_MAXMEMORY: 128mb
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        exec redis-server
+        --appendonly yes
+        --appendfsync everysec
+        --maxmemory "$${REDIS_MAXMEMORY}"
+        --maxmemory-policy noeviction
+        --requirepass "$${REDIS_PASSWORD}"
+    ports:
+      - "127.0.0.1:6380:6379"
+    volumes:
+      - test-redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    networks:
+      - test-backend
+
+  object-store:
+    image: chrislusf/seaweedfs:4.58
+    restart: unless-stopped
+    command:
+      - mini
+      - -dir=/data
+      - -ip.bind=0.0.0.0
+      - -s3.port=8333
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID in .env.test}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY in .env.test}
+      S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET in .env.test}
+      WEED_ADMIN_PASSWORD: ${S3_ADMIN_PASSWORD:?Set S3_ADMIN_PASSWORD in .env.test}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:8334:8333"
+    volumes:
+      - test-object-store-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9333/cluster/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    stop_grace_period: 1m
+    networks:
+      - test-backend
+
+networks:
+  test-backend:
+    driver: bridge
+
+volumes:
+  test-postgres-data:
+  test-redis-data:
+  test-object-store-data:

@@ -1,0 +1,36 @@
+# Local-only infrastructure access. The production Compose configuration has no
+# published infrastructure ports; storage administration stays private.
+services:
+  browser:
+    ports:
+      - "127.0.0.1:4080:4080"
+
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  redis:
+    ports:
+      - "127.0.0.1:6379:6379"
+
+  object-store:
+    ports:
+      - "127.0.0.1:8333:8333"
+
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    restart: unless-stopped
+    environment:
+      TZ: UTC
+      MP_MAX_MESSAGES: 500
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+    networks:
+      - backend

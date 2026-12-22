@@ -1,0 +1,84 @@
+services:
+  egress-proxy:
+    build:
+      context: .
+      dockerfile: apps/browser/Dockerfile
+    entrypoint: ["node", "/workspace/apps/browser/dist/proxy-main.js"]
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      BROWSER_PROXY_HOST: 0.0.0.0
+      BROWSER_PROXY_PORT: 3128
+      BROWSER_PROXY_CONTROL_TOKEN: ${BROWSER_PROXY_CONTROL_TOKEN:?Set BROWSER_PROXY_CONTROL_TOKEN}
+      BROWSER_PROXY_MAX_RESPONSE_BYTES: ${BROWSER_PROXY_MAX_RESPONSE_BYTES:-20971520}
+    cpus: 0.5
+    mem_limit: 384m
+    pids_limit: 64
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3128/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    networks:
+      - capture-egress
+      - capture-outbound
+
+  browser:
+    build:
+      context: .
+      dockerfile: apps/browser/Dockerfile
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    shm_size: 512m
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP, SYS_CHROOT]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:./apps/browser/seccomp-profile.json
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      BROWSER_HOST: 0.0.0.0
+      BROWSER_PORT: 4080
+      BROWSER_HTTP_PROXY: http://egress-proxy:3128
+      BROWSER_SERVICE_TOKEN: ${BROWSER_SERVICE_TOKEN:?Set BROWSER_SERVICE_TOKEN}
+      BROWSER_PROXY_CONTROL_TOKEN: ${BROWSER_PROXY_CONTROL_TOKEN:?Set BROWSER_PROXY_CONTROL_TOKEN}
+      BROWSER_NAVIGATION_TIMEOUT_MS: ${BROWSER_NAVIGATION_TIMEOUT_MS:-30000}
+      BROWSER_CAPTURE_TIMEOUT_MS: ${BROWSER_CAPTURE_TIMEOUT_MS:-90000}
+      BROWSER_DOM_STABLE_MS: ${BROWSER_DOM_STABLE_MS:-400}
+      BROWSER_DOM_STABILITY_TIMEOUT_MS: ${BROWSER_DOM_STABILITY_TIMEOUT_MS:-5000}
+      BROWSER_SCROLL_TIMEOUT_MS: ${BROWSER_SCROLL_TIMEOUT_MS:-12000}
+      BROWSER_MAX_RESOURCE_REQUESTS: ${BROWSER_MAX_RESOURCE_REQUESTS:-200}
+      BROWSER_MAX_REQUEST_BYTES: ${BROWSER_MAX_REQUEST_BYTES:-65536}
+      STORAGE_MAX_IMAGE_WIDTH: ${STORAGE_MAX_IMAGE_WIDTH:-4096}
+      STORAGE_MAX_IMAGE_HEIGHT: ${STORAGE_MAX_IMAGE_HEIGHT:-8192}
+      STORAGE_MAX_IMAGE_PIXELS: ${STORAGE_MAX_IMAGE_PIXELS:-6000000}
+    depends_on:
+      egress-proxy:
+        condition: service_healthy
+    cpus: 1.5
+    mem_limit: 2g
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 30s
+    networks:
+      - capture-egress
+
+networks:
+  capture-egress:
+    driver: bridge
+  capture-outbound:
+    driver: bridge

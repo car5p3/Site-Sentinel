@@ -1,0 +1,57 @@
+# Production hardening overlay. The base file intentionally declares no host
+# ports; only a later Caddy service should be exposed publicly.
+services:
+  browser:
+    # The worker/API may be run as host processes in the current release
+    # layout. Loopback is the only host binding; no remote client can control it.
+    ports:
+      - "127.0.0.1:4080:4080"
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+  egress-proxy:
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+  postgres:
+    cpus: 1.5
+    mem_limit: 2g
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+  redis:
+    cpus: 0.5
+    mem_limit: 512m
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
+
+  object-store:
+    cpus: 1.5
+    mem_limit: 2g
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
