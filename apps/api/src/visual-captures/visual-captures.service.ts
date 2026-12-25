@@ -17,6 +17,7 @@ import {
 import { OutboundUrlValidationError } from "@sitesentinel/monitoring";
 import type { AuthenticatedUser } from "../auth/auth.types";
 import { OutboundUrlSecurityService } from "../security/outbound-url-security.service";
+import { ManualCheckRateLimitService } from "../security/resource-limits.service";
 import { VisualCaptureQueueService } from "./visual-capture-queue.service";
 import type { RunVisualCheckDto } from "./dto/run-visual-check.dto";
 import {
@@ -36,6 +37,7 @@ export class VisualCapturesService {
     private readonly prisma: PrismaService,
     private readonly queue: VisualCaptureQueueService,
     private readonly urlSecurity: OutboundUrlSecurityService,
+    private readonly manualRateLimit: ManualCheckRateLimitService,
     config: ConfigService,
   ) {
     this.maximumNavigationTimeoutMs = Number(
@@ -72,6 +74,8 @@ export class VisualCapturesService {
         "Configure at least one viewport for this page before running a visual check.",
       );
 
+    await this.manualRateLimit.assertAllowed(user.id, "monitoring-check");
+
     try {
       const root = await this.urlSecurity.validate(page.website.rootUrl);
       const target = await this.urlSecurity.validate(page.url);
@@ -104,7 +108,7 @@ export class VisualCapturesService {
         type: MonitoringJobType.VISUAL,
         queueName,
         status: {
-          in: [MonitoringJobStatus.QUEUED, MonitoringJobStatus.ACTIVE],
+          in: [MonitoringJobStatus.PENDING, MonitoringJobStatus.RUNNING, MonitoringJobStatus.RETRYING, MonitoringJobStatus.QUEUED, MonitoringJobStatus.ACTIVE],
         },
       },
       select: { id: true },
@@ -154,7 +158,7 @@ export class VisualCapturesService {
         websiteId,
         websitePageId: pageId,
         type: MonitoringJobType.VISUAL,
-        status: MonitoringJobStatus.QUEUED,
+        status: MonitoringJobStatus.PENDING,
         queueName,
         scheduledFor: new Date(),
         maxAttempts: 3,

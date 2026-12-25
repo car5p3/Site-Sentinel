@@ -1,0 +1,56 @@
+name: Manually deploy production
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://${{ vars.SITE_SENTINEL_DOMAIN }}
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+      SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+    steps:
+      - name: Validate protected deployment settings
+        shell: bash
+        run: |
+          for name in SSH_HOST SSH_USER SSH_PRIVATE_KEY SSH_KNOWN_HOSTS DEPLOY_PATH; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "Missing protected production setting: $name" >&2
+              exit 1
+            fi
+          done
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Production deployment is restricted to a manually dispatched main-branch run." >&2
+            exit 1
+          fi
+      - name: Configure pinned SSH host verification
+        shell: bash
+        run: |
+          install -m 0700 -d "$RUNNER_TEMP/sitesentinel-ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/sitesentinel-ssh/id_ed25519"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/sitesentinel-ssh/known_hosts"
+          chmod 0600 "$RUNNER_TEMP/sitesentinel-ssh/id_ed25519" "$RUNNER_TEMP/sitesentinel-ssh/known_hosts"
+      - name: Fetch and deploy the exact reviewed commit
+        shell: bash
+        run: |
+          printf -v remote_path '%q' "$DEPLOY_PATH"
+          printf -v remote_sha '%q' "$GITHUB_SHA"
+          remote_command="cd -- $remote_path && git fetch --no-tags origin $remote_sha && git checkout --detach $remote_sha && ./scripts/production/update.sh $remote_sha"
+          ssh -p "$SSH_PORT" \
+            -i "$RUNNER_TEMP/sitesentinel-ssh/id_ed25519" \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/sitesentinel-ssh/known_hosts" \
+            "$SSH_USER@$SSH_HOST" "$remote_command"

@@ -2,11 +2,12 @@ import { Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { createHash } from "node:crypto";
 import { Job } from "bullmq";
-import { ComparisonResult, MonitoringJobStatus, MonitoringJobType, Prisma, PrismaService } from "@sitesentinel/database";
-import { signInternalRequest } from "@sitesentinel/monitoring";
+import { ComparisonResult, IncidentSeverity, IncidentType, MonitoringJobStatus, MonitoringJobType, Prisma, PrismaService } from "@sitesentinel/database";
+import { openOrRecordIncident, resolveIncident, signInternalRequest } from "@sitesentinel/monitoring";
 import { comparePngImages, noBaselineComparison, type IgnoreRectangle, type VisualComparisonOutput } from "@sitesentinel/visual-comparison";
-import type { BrowserCaptureErrorResponse, BrowserCaptureMetadata, BrowserCaptureRequest, VisualCaptureQueuePayload, VisualComparisonEventPayload } from "@sitesentinel/shared-types";
+import type { BrowserCaptureErrorResponse, BrowserCaptureMetadata, BrowserCaptureRequest, VisualCaptureQueuePayload, VisualComparisonEventPayload, VisualComparisonWorkPayload } from "@sitesentinel/shared-types";
 import { VisualComparisonEventsPublisher } from "./visual-comparison-events.publisher";
+import { VisualComparisonQueueClient } from "./visual-comparison-queue.client";
 
 interface CaptureSnapshot {
   version: number;
@@ -45,6 +46,7 @@ export class VisualCaptureProcessor {
     private readonly prisma: PrismaService,
     config: ConfigService,
     private readonly comparisonEvents: VisualComparisonEventsPublisher,
+    private readonly comparisonQueue: VisualComparisonQueueClient,
   ) {
     this.browserServiceUrl = this.requiredUrl(config.get<string>("BROWSER_SERVICE_URL", "http://127.0.0.1:4080"), "BROWSER_SERVICE_URL");
     this.nodeEnvironment = config.get<string>("NODE_ENV", "development");
@@ -69,7 +71,7 @@ export class VisualCaptureProcessor {
 
     const startedAt = Date.now();
     const attemptCount = queueJob.attemptsMade + 1;
-    await this.prisma.monitoringJob.update({ where: { id: job.id }, data: { status: MonitoringJobStatus.ACTIVE, startedAt: new Date(), attemptCount, errorCode: null, errorSummary: null } });
+    await this.prisma.monitoringJob.update({ where: { id: job.id }, data: { status: MonitoringJobStatus.RUNNING, startedAt: new Date(), attemptCount, workerId: currentWorkerId(), errorCode: null, errorSummary: null } });
     try {
       const snapshot = this.captureSnapshot(job.captureConfig);
       if (!job.requestedBy || !job.websitePage || !job.websitePage.website?.authorizationAcknowledgedAt || !job.websitePage.website.authorizationRecord) {
@@ -127,8 +129,8 @@ export class VisualCaptureProcessor {
           maskedRegions = result.metadata.maskedRegions;
           alreadyStored = stored.alreadyStored;
         }
-        const comparison = await this.compareAndPersist({
-          jobId: job.id,
+        const comparison = await this.comparisonQueue.compare({
+          monitoringJobId: job.id,
           workspaceId: job.workspaceId,
           websiteId: job.websiteId,
           websitePageId: job.websitePageId!,
@@ -136,6 +138,7 @@ export class VisualCaptureProcessor {
           requestedById: job.requestedBy.id,
           screenshotId,
           captureConfigHash: snapshot.captureConfigHash,
+          captureConfig: this.viewportCaptureConfig(snapshot, viewport),
           pixelThreshold: snapshot.pixelThreshold,
           alertThresholdPercent: snapshot.alertThresholdPercent,
           maskedRegions,
@@ -172,15 +175,33 @@ export class VisualCaptureProcessor {
       await this.prisma.monitoringJob.update({
         where: { id: job.id },
         data: {
-          status: isFinalAttempt ? MonitoringJobStatus.FAILED : MonitoringJobStatus.QUEUED,
+          status: isFinalAttempt ? MonitoringJobStatus.FAILED : MonitoringJobStatus.RETRYING,
+          workerId: currentWorkerId(),
           errorCode: classified.code,
           errorSummary: classified.message,
           ...(isFinalAttempt ? { finishedAt: new Date(), durationMs: Date.now() - startedAt } : {}),
         },
       });
-      this.logger.warn(`Visual capture job ${job.id} attempt ${attemptCount} failed (${classified.code}).`);
+      this.logger.warn(JSON.stringify({ event: "monitoring_job_failed", monitoringJobId: job.id, type: MonitoringJobType.VISUAL, attempt: attemptCount, maxAttempts: maximumAttempts, status: isFinalAttempt ? MonitoringJobStatus.FAILED : MonitoringJobStatus.RETRYING, errorCode: classified.code, workerId: currentWorkerId() }));
       throw classified;
     }
+  }
+
+  async processComparison(input: VisualComparisonWorkPayload): Promise<Prisma.InputJsonObject> {
+    return this.compareAndPersist({
+      jobId: input.monitoringJobId,
+      workspaceId: input.workspaceId,
+      websiteId: input.websiteId,
+      websitePageId: input.websitePageId,
+      viewportId: input.viewportId,
+      requestedById: input.requestedById,
+      screenshotId: input.screenshotId,
+      captureConfigHash: input.captureConfigHash,
+      captureConfig: input.captureConfig as Prisma.InputJsonObject,
+      pixelThreshold: input.pixelThreshold,
+      alertThresholdPercent: input.alertThresholdPercent,
+      maskedRegions: input.maskedRegions as IgnoreRectangle[],
+    });
   }
 
   private async compareAndPersist(input: {
@@ -192,6 +213,7 @@ export class VisualCaptureProcessor {
     requestedById: string;
     screenshotId: string;
     captureConfigHash: string;
+    captureConfig: Prisma.InputJsonObject;
     pixelThreshold: number;
     alertThresholdPercent: number;
     maskedRegions: IgnoreRectangle[];
@@ -200,6 +222,7 @@ export class VisualCaptureProcessor {
       where: { monitoringJobId_actualScreenshotId: { monitoringJobId: input.jobId, actualScreenshotId: input.screenshotId } },
     });
     if (existing) {
+      if (isBaselineCandidateResult(existing.result)) await this.ensurePendingBaseline(input);
       if (existing.result === ComparisonResult.CHANGED && existing.baselineId && existing.changedPixels !== null && existing.changePercentage !== null) {
         await this.publishChange(input, {
           id: existing.id,
@@ -218,7 +241,7 @@ export class VisualCaptureProcessor {
         websitePageId: input.websitePageId,
         viewportId: input.viewportId,
         captureConfigHash: input.captureConfigHash,
-        status: "APPROVED",
+        status: "ACTIVE",
         screenshot: { storageDeletedAt: null },
       },
       orderBy: [{ version: "desc" }, { approvedAt: "desc" }],
@@ -253,8 +276,8 @@ export class VisualCaptureProcessor {
     }
 
     const completedAt = new Date();
-    const record = await this.prisma.visualComparison.create({
-      data: {
+    const { record } = await this.prisma.$transaction(async (tx) => {
+      const savedComparison = await tx.visualComparison.create({ data: {
         id: comparisonId,
         websiteId: input.websiteId,
         websitePageId: input.websitePageId,
@@ -280,8 +303,37 @@ export class VisualCaptureProcessor {
         errorCode: outcome.errorCode,
         errorSummary: outcome.errorSummary,
         completedAt,
-      },
-    });
+      } });
+      const visualKey = `visual-change:page:${input.websitePageId}:viewport:${input.viewportId}:config:${input.captureConfigHash}`;
+      const sizeKey = `screenshot-size-mismatch:page:${input.websitePageId}:viewport:${input.viewportId}:config:${input.captureConfigHash}`;
+      if (outcome.result === ComparisonResult.CHANGED && baseline && outcome.thresholdExceeded) {
+        await openOrRecordIncident(tx, {
+          workspaceId: input.workspaceId, websiteId: input.websiteId, websitePageId: input.websitePageId,
+          type: IncidentType.VISUAL_CHANGE, severity: (outcome.changePercentage ?? 0) >= 10 ? IncidentSeverity.HIGH : IncidentSeverity.MEDIUM,
+          dedupeKey: visualKey, eventKey: `visual-change:${savedComparison.id}`,
+          title: "Visual change detected", summary: `A ${outcome.changePercentage?.toFixed(2) ?? "0.00"}% visual difference exceeded the configured alert threshold.`,
+          detailsText: `${outcome.changedPixels ?? 0} pixels changed; alert threshold is ${input.alertThresholdPercent}%.`, detectedAt: completedAt,
+          monitoringJobId: input.jobId, visualComparisonId: savedComparison.id, screenshotId: input.screenshotId,
+          details: { changedPixels: outcome.changedPixels, changePercentage: outcome.changePercentage, alertThresholdPercent: input.alertThresholdPercent } as Prisma.InputJsonObject,
+        });
+      } else if (outcome.result === ComparisonResult.SIZE_MISMATCH) {
+        await openOrRecordIncident(tx, {
+          workspaceId: input.workspaceId, websiteId: input.websiteId, websitePageId: input.websitePageId,
+          type: IncidentType.SCREENSHOT_SIZE_MISMATCH, severity: IncidentSeverity.MEDIUM,
+          dedupeKey: sizeKey, eventKey: `screenshot-size-mismatch:${savedComparison.id}`,
+          title: "Screenshot dimensions changed", summary: "The new screenshot dimensions do not match the active baseline.",
+          detailsText: outcome.errorSummary ?? "The screenshot size is incompatible with the active baseline.", detectedAt: completedAt,
+          monitoringJobId: input.jobId, visualComparisonId: savedComparison.id, screenshotId: input.screenshotId,
+          details: { comparisonResult: outcome.result, baselineId: baseline?.id ?? null } as Prisma.InputJsonObject,
+        });
+        await resolveIncident(tx, { dedupeKey: visualKey, eventKey: `visual-cleared-by-size:${savedComparison.id}`, resolvedAt: completedAt, summary: "A screenshot dimension mismatch replaced the previous pixel difference condition.", monitoringJobId: input.jobId, visualComparisonId: savedComparison.id, screenshotId: input.screenshotId });
+      } else if (outcome.result === ComparisonResult.UNCHANGED || outcome.result === ComparisonResult.WITHIN_TOLERANCE) {
+        await resolveIncident(tx, { dedupeKey: visualKey, eventKey: `visual-recovered:${savedComparison.id}`, resolvedAt: completedAt, summary: "The visual comparison is now within the configured tolerance.", monitoringJobId: input.jobId, visualComparisonId: savedComparison.id, screenshotId: input.screenshotId });
+        await resolveIncident(tx, { dedupeKey: sizeKey, eventKey: `size-recovered:${savedComparison.id}`, resolvedAt: completedAt, summary: "Screenshot dimensions match the active baseline again.", monitoringJobId: input.jobId, visualComparisonId: savedComparison.id, screenshotId: input.screenshotId });
+      }
+      if (isBaselineCandidateResult(outcome.result)) await this.ensurePendingBaseline(input, tx);
+      return { record: savedComparison };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     if (outcome.result === "CHANGED" && baseline && outcome.thresholdExceeded && outcome.changedPixels !== null && outcome.changePercentage !== null) {
       await this.publishChange(input, {
         id: record.id,
@@ -293,6 +345,50 @@ export class VisualCaptureProcessor {
       });
     }
     return this.comparisonPayload(record);
+  }
+
+  private async ensurePendingBaseline(
+    input: { websitePageId: string; viewportId: string; screenshotId: string; captureConfigHash: string; captureConfig: Prisma.InputJsonObject },
+    transaction?: Prisma.TransactionClient,
+  ): Promise<void> {
+    const create = async (tx: Prisma.TransactionClient) => {
+      const lockKey = `sitesentinel-baseline:${input.websitePageId}:${input.viewportId}:${input.captureConfigHash}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+      const existing = await tx.baseline.findFirst({ where: { screenshotId: input.screenshotId, captureConfigHash: input.captureConfigHash }, select: { id: true } });
+      if (existing) return;
+      const latest = await tx.baseline.aggregate({ where: { websitePageId: input.websitePageId, viewportId: input.viewportId, captureConfigHash: input.captureConfigHash }, _max: { version: true } });
+      await tx.baseline.create({ data: {
+        websitePageId: input.websitePageId,
+        viewportId: input.viewportId,
+        screenshotId: input.screenshotId,
+        captureConfigHash: input.captureConfigHash,
+        captureConfig: input.captureConfig,
+        version: (latest._max.version ?? 0) + 1,
+        status: "PENDING",
+      } });
+      await tx.screenshot.update({ where: { id: input.screenshotId }, data: { purpose: "BASELINE" } });
+    };
+    if (transaction) await create(transaction);
+    else await this.prisma.$transaction(create, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  }
+
+  private viewportCaptureConfig(snapshot: CaptureSnapshot, viewport: BrowserCaptureRequest["viewport"]): Prisma.InputJsonObject {
+    return {
+      version: snapshot.version,
+      pageUrl: snapshot.pageUrl,
+      authorizedRootUrl: snapshot.authorizedRootUrl,
+      timezoneId: snapshot.timezoneId,
+      fullPage: snapshot.fullPage,
+      waitUntil: snapshot.waitUntil,
+      navigationTimeoutMs: snapshot.navigationTimeoutMs,
+      readinessSelector: snapshot.readinessSelector,
+      pixelThreshold: snapshot.pixelThreshold,
+      alertThresholdPercent: snapshot.alertThresholdPercent,
+      dynamicMaskSelectors: [...snapshot.dynamicMaskSelectors],
+      consentBannerSelectors: [...snapshot.consentBannerSelectors],
+      captureConfigHash: snapshot.captureConfigHash,
+      viewports: [{ ...viewport }],
+    };
   }
 
   private async downloadComparisonInput(
@@ -419,11 +515,13 @@ export class VisualCaptureProcessor {
     comparisonDurationMs: number;
     errorCode: string | null;
     errorSummary: string | null;
+    reviewStatus: string;
   }): Prisma.InputJsonObject {
     return {
       id: comparison.id,
       result: comparison.result,
       baselineId: comparison.baselineId,
+      reviewStatus: comparison.reviewStatus,
       totalPixels: comparison.totalPixels?.toString() ?? null,
       comparedPixels: comparison.comparedPixels?.toString() ?? null,
       ignoredPixels: comparison.ignoredPixels?.toString() ?? null,
@@ -599,6 +697,12 @@ export class VisualCaptureProcessor {
     if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error(`${name} must be a valid HTTP(S) URL.`);
     return value.replace(/\/$/, "");
   }
+}
+
+function currentWorkerId(): string { return `${process.env.WORKER_ID?.trim() || process.env.HOSTNAME || "worker"}:${process.pid}`.slice(0, 120); }
+
+function isBaselineCandidateResult(result: ComparisonResult): boolean {
+  return result === ComparisonResult.NO_BASELINE || result === ComparisonResult.CHANGED || result === ComparisonResult.SIZE_MISMATCH;
 }
 
 function stableUuid(input: string): string {

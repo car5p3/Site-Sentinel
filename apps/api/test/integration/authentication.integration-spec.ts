@@ -6,6 +6,7 @@ import { AppModule } from "../../src/app.module";
 import { MailService } from "../../src/mail/mail.service";
 import request, { type Response } from "supertest";
 import { ValidationPipe, type INestApplication } from "@nestjs/common";
+import { DomainQueueService } from "../../src/domain-expiration/domain-queue.service";
 
 const trustedOrigin = "http://localhost:3000";
 const validPassword = "Correct!Horse42";
@@ -25,6 +26,7 @@ describe("Authentication and authorization (integration)", () => {
     moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(MailService)
       .useValue(mailMock)
+      .overrideProvider(DomainQueueService).useValue({ enqueue: jest.fn<Promise<void>, [string]>() })
       .compile();
     app = moduleRef.createNestApplication();
     app.getHttpAdapter().getInstance().set("trust proxy", 1);
@@ -133,6 +135,17 @@ describe("Authentication and authorization (integration)", () => {
     expect((await getWorkspaces()).status).toBe(401);
     expect((await get("/admin/users")).status).toBe(401);
     expect(user.id).toBeTruthy();
+  });
+
+  it("revokes sessions after the idle timeout and records the expiry event", async () => {
+    const signedUp = await register(uniqueEmail());
+    const cookie = cookieFrom(signedUp);
+    const token = cookie.split("=")[1]!;
+    const session = await prisma.session.findUniqueOrThrow({ where: { tokenHash: tokenHash(token) }, select: { id: true, tokenHash: true } });
+    await prisma.session.update({ where: { id: session.id }, data: { lastSeenAt: new Date(Date.now() - 25 * 60 * 60 * 1000) } });
+    expect((await get("/auth/me", cookie)).status).toBe(401);
+    expect((await prisma.session.findUniqueOrThrow({ where: { id: session.id }, select: { revokedAt: true } })).revokedAt).toBeInstanceOf(Date);
+    expect(await prisma.auditLog.findFirst({ where: { targetType: "Session", targetId: session.id, action: "AUTH_SESSION_IDLE_EXPIRED" } })).not.toBeNull();
   });
 
   it("rejects unsafe cookie-authenticated requests from an untrusted origin", async () => {

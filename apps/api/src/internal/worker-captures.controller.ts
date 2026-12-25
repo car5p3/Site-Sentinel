@@ -1,7 +1,7 @@
 import { BadRequestException, Controller, Get, Header, Headers, HttpCode, Param, ParseUUIDPipe, Post, Req, StreamableFile, UseGuards } from "@nestjs/common";
 import { ApiConsumes, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { createHash } from "node:crypto";
-import { Prisma, PrismaService, MonitoringJobStatus, MonitoringJobType } from "@sitesentinel/database";
+import { PrismaService, MonitoringJobStatus, MonitoringJobType } from "@sitesentinel/database";
 import type { Request } from "express";
 import type { BrowserCaptureMetadata } from "@sitesentinel/shared-types";
 import { Public } from "../auth/decorators/public.decorator";
@@ -48,7 +48,7 @@ export class WorkerCapturesController {
     }
 
     const job = await this.prisma.monitoringJob.findFirst({
-      where: { id: jobId, type: MonitoringJobType.VISUAL, queueName: "visual-capture", status: MonitoringJobStatus.ACTIVE, requestedById: { not: null } },
+      where: { id: jobId, type: MonitoringJobType.VISUAL, queueName: "visual-capture", status: { in: [MonitoringJobStatus.RUNNING, MonitoringJobStatus.ACTIVE] }, requestedById: { not: null } },
       include: { requestedBy: true, websitePage: { include: { website: { select: { rootUrl: true, workspaceId: true } } } } },
     });
     if (!job || !job.requestedBy || !job.websitePage) throw new BadRequestException("The active visual capture job was not found.");
@@ -86,7 +86,7 @@ export class WorkerCapturesController {
       bytes: request.body,
       monitoringJobId: job.id,
       capturedAt: new Date(metadata.capturedAt),
-      maskedRegions: metadata.maskedRegions as unknown as Prisma.InputJsonValue,
+      maskedRegions: metadata.maskedRegions,
     });
     return { screenshot: this.safeScreenshot(screenshot), alreadyStored: false };
   }
@@ -104,7 +104,7 @@ export class WorkerCapturesController {
   ): Promise<StreamableFile> {
     if (role !== "baseline" && role !== "current") throw new BadRequestException("The comparison input role is invalid.");
     const job = await this.prisma.monitoringJob.findFirst({
-      where: { id: jobId, type: MonitoringJobType.VISUAL, queueName: "visual-capture", status: MonitoringJobStatus.ACTIVE },
+      where: { id: jobId, type: MonitoringJobType.VISUAL, queueName: "visual-capture", status: { in: [MonitoringJobStatus.RUNNING, MonitoringJobStatus.ACTIVE] } },
       select: { id: true, websiteId: true, websitePageId: true, captureConfig: true },
     });
     if (!job?.websitePageId) throw new BadRequestException("The active visual comparison job was not found.");
@@ -128,14 +128,14 @@ export class WorkerCapturesController {
     @Param("jobId", new ParseUUIDPipe({ version: "4" })) jobId: string,
     @Param("actualScreenshotId", new ParseUUIDPipe({ version: "4" })) actualScreenshotId: string,
     @Param("viewportId", new ParseUUIDPipe({ version: "4" })) viewportId: string,
-    @Param("comparisonId", new ParseUUIDPipe({ version: "4" })) comparisonId: string,
+    @Param("comparisonId", new ParseUUIDPipe({ version: "5" })) comparisonId: string,
     @Param("kind") kind: string,
     @Req() request: Request,
   ) {
     if (kind !== "difference" && kind !== "overlay") throw new BadRequestException("The comparison artifact kind is invalid.");
     if (!Buffer.isBuffer(request.body) || request.body.length < 33) throw new BadRequestException("A non-empty PNG comparison artifact is required.");
     const job = await this.prisma.monitoringJob.findFirst({
-      where: { id: jobId, type: MonitoringJobType.VISUAL, queueName: "visual-capture", status: MonitoringJobStatus.ACTIVE, requestedById: { not: null } },
+      where: { id: jobId, type: MonitoringJobType.VISUAL, queueName: "visual-capture", status: { in: [MonitoringJobStatus.RUNNING, MonitoringJobStatus.ACTIVE] }, requestedById: { not: null } },
       include: { requestedBy: true },
     });
     if (!job?.requestedBy || !job.websitePageId) throw new BadRequestException("The active visual comparison job was not found.");
@@ -166,7 +166,7 @@ export class WorkerCapturesController {
 
   private async findApprovedBaselineScreenshot(websitePageId: string, viewportId: string, captureConfigHash: string, screenshotId: string) {
     const baseline = await this.prisma.baseline.findFirst({
-      where: { websitePageId, viewportId, captureConfigHash, screenshotId, status: "APPROVED" },
+      where: { websitePageId, viewportId, captureConfigHash, screenshotId, status: "ACTIVE" },
       include: { screenshot: true },
       orderBy: { version: "desc" },
     });

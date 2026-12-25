@@ -19,6 +19,14 @@ export class AuthRateLimitService {
     await this.assertAllowed("password-complete", ip, tokenHash, 20, 5);
   }
 
+  async assertEmailChangeRequestAllowed(ip: string, email: string): Promise<void> {
+    await this.assertAllowed("email-change-request", ip, email, 10, 3);
+  }
+
+  async assertEmailChangeVerificationAllowed(ip: string, tokenHash: string): Promise<void> {
+    await this.assertAllowed("email-change-complete", ip, tokenHash, 20, 5);
+  }
+
   async clearAccountLoginAttempts(email: string): Promise<void> {
     await this.redis.delete(this.key("login", "account", email));
   }

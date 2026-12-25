@@ -4,6 +4,19 @@
   "private": true,
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "scripts": { "build": "tsc", "typecheck": "tsc --noEmit" },
-  "dependencies": { "@sitesentinel/shared-types": "0.1.0" }
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "jest --config jest.config.ts --runInBand"
+  },
+  "dependencies": {
+    "@sitesentinel/database": "0.1.0",
+    "@sitesentinel/shared-types": "0.1.0",
+    "tldts": "7.6.10"
+  },
+  "devDependencies": {
+    "@types/jest": "30.0.0",
+    "jest": "30.5.2",
+    "ts-jest": "29.4.15"
+  }
 }

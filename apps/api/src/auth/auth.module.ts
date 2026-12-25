@@ -18,6 +18,6 @@ import { SessionGuard } from "./session.guard";
     { provide: APP_GUARD, useClass: AuthOriginGuard },
     { provide: APP_GUARD, useClass: SessionGuard },
   ],
-  exports: [AuthService],
+  exports: [AuthService, AuthRateLimitService],
 })
 export class AuthModule {}

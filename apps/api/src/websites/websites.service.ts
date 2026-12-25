@@ -6,14 +6,16 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { createHash } from "node:crypto";
+import { ConfigService } from "@nestjs/config";
 import {
+  CheckStatus,
   Prisma,
   PrismaService,
   WebsiteStatus,
   type Website,
 } from "@sitesentinel/database";
 import type { AuthenticatedUser } from "../auth/auth.types";
-import { OutboundUrlValidationError } from "@sitesentinel/monitoring";
+import { OutboundUrlValidationError, registrableDomain } from "@sitesentinel/monitoring";
 import { defaultWebsiteStorageQuotaFromEnvironment } from "@sitesentinel/storage";
 import { ScreenshotStorageService } from "../storage/storage.service";
 import { OutboundUrlSecurityService } from "../security/outbound-url-security.service";
@@ -53,12 +55,39 @@ type SerializedWebsiteDetail = Omit<WebsiteDetail, "storageQuotaBytes"> & {
 };
 type DatabaseSession = Prisma.TransactionClient;
 
+export interface CaptureConfigurationFingerprintInput {
+  pageUrl: string;
+  authorizedRootUrl: string;
+  timezone: string;
+  fullPage: boolean;
+  waitUntil: string;
+  timeoutMs: number;
+  readinessSelector: string | null;
+  ignoreSelectors: string[];
+  consentBannerSelectors: string[];
+}
+
+export function captureConfigurationHash(input: CaptureConfigurationFingerprintInput): string {
+  return createHash("sha256").update(JSON.stringify({
+    pageUrl: input.pageUrl,
+    authorizedRootUrl: input.authorizedRootUrl,
+    timezone: input.timezone,
+    fullPage: input.fullPage,
+    waitUntil: input.waitUntil,
+    timeoutMs: input.timeoutMs,
+    readinessSelector: input.readinessSelector,
+    ignoreSelectors: [...input.ignoreSelectors].sort(),
+    consentBannerSelectors: [...input.consentBannerSelectors].sort(),
+  })).digest("hex");
+}
+
 @Injectable()
 export class WebsitesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly urlSecurity: OutboundUrlSecurityService,
     private readonly screenshots: ScreenshotStorageService,
+    private readonly config: ConfigService,
   ) {}
 
   async list(user: AuthenticatedUser, query: WebsiteListQueryDto) {
@@ -117,10 +146,24 @@ export class WebsitesService {
     const workspaceId = await this.resolveWorkspaceForCreate(user.id, dto.workspaceId);
     const root = await this.validateRootUrl(dto.rootUrl);
     const pages = await Promise.all((dto.pages ?? []).map((page) => this.validatePageInput(root.href, page)));
-    const timezone = this.validateTimezone(dto.monitoringTimezone ?? "UTC");
-
     try {
       const website = await this.prisma.$transaction(async (tx) => {
+        const userPreferences = await tx.userSettings.findUnique({
+          where: { userId: user.id },
+          include: { defaultNotificationChannels: { include: { notificationChannel: { select: { id: true, workspaceId: true } } } } },
+        });
+        const timezone = this.validateTimezone(dto.monitoringTimezone ?? userPreferences?.monitoringTimezone ?? "UTC");
+        const preferenceViewportKeys = userPreferences?.defaultViewportKeys.length ? userPreferences.defaultViewportKeys : ["desktop-default"];
+        const preferredIds = (await tx.viewport.findMany({ where: { key: { in: preferenceViewportKeys }, isBuiltIn: true }, select: { id: true } })).map(({ id }) => id);
+        const defaultViewportIds = preferredIds.length ? preferredIds : userPreferences ? [] : await this.defaultViewportIds(tx);
+        if (!defaultViewportIds.length) throw new ConflictException("Your saved default viewports are no longer available. Update preferences before creating a monitored website.");
+        const limits = await tx.user.findUniqueOrThrow({ where: { id: user.id }, select: { maxWebsites: true, maxPagesPerWebsite: true, maxActiveSchedules: true } });
+        const websiteCount = await tx.website.count({ where: { createdById: user.id } });
+        if (websiteCount >= limits.maxWebsites) throw new ConflictException("Your account has reached its registered website limit. Contact an administrator to adjust it.");
+        if (pages.length > limits.maxPagesPerWebsite) throw new ConflictException("This website would exceed your account's page limit. Contact an administrator to adjust it.");
+        const requestedSchedules = (dto.domainMonitoringEnabled ? 1 : 0) + (dto.certificateMonitoringEnabled ? 1 : 0) + pages.reduce((total, page) => total + this.pageScheduleContribution({ viewportIds: defaultViewportIds, ...page.dto.configuration }, page.dto.enabled ?? true), 0);
+        const existingSchedules = await this.activeScheduleCountForOwner(tx, user.id);
+        if (existingSchedules + requestedSchedules > limits.maxActiveSchedules) throw new ConflictException("This configuration would exceed your account's active monitoring limit. Contact an administrator to adjust it.");
         const created = await tx.website.create({
           data: {
             workspaceId,
@@ -138,6 +181,8 @@ export class WebsitesService {
             certificateIntervalMinutes: this.domainInterval(dto.certificateIntervalMinutes ?? 1440),
             notifyDomainExpiry: dto.notifyDomainExpiry ?? true,
             notifyCertificateExpiry: dto.notifyCertificateExpiry ?? true,
+            domainReminderDays: this.cleanReminderDays(dto.domainReminderDays ?? userPreferences?.domainExpiryReminderDays ?? [60, 30, 14, 7, 1]),
+            certificateReminderDays: this.cleanReminderDays(userPreferences?.certificateExpiryReminderDays ?? [60, 30, 14, 7, 1]),
             storageQuotaBytes: defaultWebsiteStorageQuotaFromEnvironment(),
           },
         });
@@ -153,10 +198,31 @@ export class WebsitesService {
               sortOrder: index,
             },
           });
-          if (pageInput.dto.configuration) await this.saveConfiguration(tx, createdPage.id, pageInput.dto.configuration);
+          const pageDefaults: MonitorConfigurationDto = {
+            visualEnabled: true,
+            visualIntervalMinutes: userPreferences?.visualIntervalMinutes ?? 60,
+            uptimeEnabled: false,
+            uptimeIntervalMinutes: userPreferences?.uptimeIntervalMinutes ?? 5,
+            viewportIds: defaultViewportIds,
+            visualAlertPercent: userPreferences?.visualAlertPercent ?? 0.5,
+            fullPage: userPreferences?.screenshotFullPage ?? true,
+            waitUntil: userPreferences?.screenshotWaitUntil ?? "networkidle",
+            timeoutMs: userPreferences?.screenshotTimeoutMs ?? 30000,
+          };
+          await this.saveConfiguration(tx, createdPage.id, { ...pageDefaults, ...pageInput.dto.configuration });
         }
+        const defaultChannelIds = userPreferences?.defaultNotificationChannels.filter(({ notificationChannel }) => notificationChannel.workspaceId === workspaceId).map(({ notificationChannelId }) => notificationChannelId) ?? [];
+        if (defaultChannelIds.length && userPreferences) await tx.notificationChannelWebsite.createMany({ data: defaultChannelIds.map((notificationChannelId) => ({
+          notificationChannelId,
+          websiteId: created.id,
+          isUserDefault: true,
+          eventPreferencesOverride: userPreferences.notificationEventPreferences,
+          cooldownSecondsOverride: userPreferences.notificationCooldownSeconds,
+          notifyRecoveryOverride: userPreferences.notifyRecovery,
+        })), skipDuplicates: true });
+        await tx.auditLog.create({ data: { workspaceId, actorId: user.id, action: "WEBSITE_CREATED", targetType: "Website", targetId: created.id, details: { name: created.name, pageCount: pages.length } } });
         return tx.website.findUniqueOrThrow({ where: { id: created.id }, include: websiteDetailInclude });
-      });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
       return { website: this.serializeWebsite({ ...website, monitoringEnabled: website.status === WebsiteStatus.ACTIVE }) };
     } catch (error) {
       this.throwIfUniqueConflict(error, "A website with this URL already exists in the selected workspace.");
@@ -191,8 +257,20 @@ export class WebsitesService {
     }
 
     if (!Object.keys(data).length) throw new BadRequestException("Provide at least one website field to update.");
+    const rootChanged = dto.rootUrl !== undefined && data.rootUrl !== current.rootUrl;
     try {
-      const website = await this.prisma.website.update({ where: { id: current.id }, data });
+      const website = await this.prisma.$transaction(async (tx) => {
+        if (dto.monitoringEnabled === true && current.status !== WebsiteStatus.ACTIVE && current.createdById) {
+          const limits = await tx.user.findUniqueOrThrow({ where: { id: current.createdById }, select: { maxActiveSchedules: true } });
+          const existingSchedules = await this.activeScheduleCountForOwner(tx, current.createdById);
+          const websiteSchedules = await this.websiteScheduleContribution(tx, current.id);
+          if (existingSchedules + websiteSchedules > limits.maxActiveSchedules) throw new ConflictException("Resuming this website would exceed its owner's active monitoring limit. Ask an administrator to adjust the limit.");
+        }
+        const updated = await tx.website.update({ where: { id: current.id }, data });
+        if (rootChanged) await this.refreshWebsiteCaptureConfigHashes(tx, current.id);
+        await tx.auditLog.create({ data: { workspaceId: current.workspaceId, actorId: user.id, action: "WEBSITE_UPDATED", targetType: "Website", targetId: current.id, details: { changedFields: Object.keys(dto).filter((key) => key !== "authorizationAcknowledged") } } });
+        return updated;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
       return { website: this.serializeWebsite({ ...website, monitoringEnabled: website.status === WebsiteStatus.ACTIVE }) };
     } catch (error) {
       this.throwIfUniqueConflict(error, "A website with this URL already exists in the selected workspace.");
@@ -205,13 +283,14 @@ export class WebsitesService {
     await this.prisma.$transaction(async (tx) => {
       await this.screenshots.lockWebsite(tx, website.id);
       await this.screenshots.deleteWebsiteObjects(tx, website.id);
+      await tx.auditLog.create({ data: { workspaceId: website.workspaceId, actorId: user.id, action: "WEBSITE_REMOVED", targetType: "Website", targetId: website.id, details: { name: website.name } } });
       await tx.website.delete({ where: { id: website.id } });
     });
     return { status: "deleted" };
   }
 
   async updateMonitoring(user: AuthenticatedUser, websiteId: string, dto: UpdateWebsiteMonitoringDto) {
-    await this.findWebsite(user.id, websiteId, true);
+    const current = await this.findWebsite(user.id, websiteId, true);
     const data: Prisma.WebsiteUpdateInput = {};
     if (dto.domainMonitoringEnabled !== undefined) data.domainMonitoringEnabled = dto.domainMonitoringEnabled;
     if (dto.domainIntervalMinutes !== undefined) data.domainIntervalMinutes = this.domainInterval(dto.domainIntervalMinutes);
@@ -220,8 +299,36 @@ export class WebsitesService {
     if (dto.monitoringTimezone !== undefined) data.monitoringTimezone = this.validateTimezone(dto.monitoringTimezone);
     if (dto.notifyDomainExpiry !== undefined) data.notifyDomainExpiry = dto.notifyDomainExpiry;
     if (dto.notifyCertificateExpiry !== undefined) data.notifyCertificateExpiry = dto.notifyCertificateExpiry;
+    if (dto.domainReminderDays !== undefined) data.domainReminderDays = this.cleanReminderDays(dto.domainReminderDays);
     if (!Object.keys(data).length) throw new BadRequestException("Provide at least one monitoring setting to update.");
-    const website = await this.prisma.website.update({ where: { id: websiteId }, data });
+    const timezoneChanged = dto.monitoringTimezone !== undefined && data.monitoringTimezone !== current.monitoringTimezone;
+    const website = await this.prisma.$transaction(async (tx) => {
+      if (current.status === WebsiteStatus.ACTIVE && current.createdById) {
+        const limits = await tx.user.findUniqueOrThrow({ where: { id: current.createdById }, select: { maxActiveSchedules: true } });
+        const before = Number(current.domainMonitoringEnabled) + Number(current.certificateMonitoringEnabled);
+        const after = Number(dto.domainMonitoringEnabled ?? current.domainMonitoringEnabled) + Number(dto.certificateMonitoringEnabled ?? current.certificateMonitoringEnabled);
+        const existingSchedules = await this.activeScheduleCountForOwner(tx, current.createdById);
+        if (existingSchedules - before + after > limits.maxActiveSchedules) throw new ConflictException("This configuration would exceed its owner's active monitoring limit. Ask an administrator to adjust the limit.");
+      }
+      const updated = await tx.website.update({ where: { id: websiteId }, data });
+      await tx.auditLog.create({ data: { workspaceId: current.workspaceId, actorId: user.id, action: "MONITORING_CONFIGURATION_CHANGED", targetType: "Website", targetId: websiteId, details: { changedFields: Object.keys(dto) } } });
+      if (timezoneChanged) await this.refreshWebsiteCaptureConfigHashes(tx, websiteId);
+      if (dto.domainReminderDays !== undefined && JSON.stringify(dto.domainReminderDays) !== JSON.stringify(current.domainReminderDays)) {
+        const domain = registrableDomain(updated.normalizedHost);
+        if (domain) {
+          const automatic = await tx.domainCheck.findFirst({
+            where: { websiteId, domain, lookupSource: { in: ["RDAP", "WHOIS"] }, status: CheckStatus.SUCCESS, expiresAt: { not: null } },
+            orderBy: [{ checkedAt: "desc" }, { id: "desc" }],
+            select: { expiresAt: true, checkedAt: true },
+          });
+          const manualIsNewer = updated.manualDomainExpiresAt && updated.manualDomainExpiryVerifiedAt && (!automatic || updated.manualDomainExpiryVerifiedAt > automatic.checkedAt);
+          const expiresAt = manualIsNewer ? updated.manualDomainExpiresAt : automatic?.expiresAt ?? updated.manualDomainExpiresAt;
+          if (expiresAt) await this.prepareDomainReminderEvents(tx, websiteId, domain, expiresAt, updated.domainReminderDays, new Date());
+          else await tx.domainReminderEvent.updateMany({ where: { websiteId, domain, cancelledAt: null }, data: { cancelledAt: new Date() } });
+        }
+      }
+      return updated;
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     return { website: this.serializeWebsite(website) };
   }
 
@@ -230,6 +337,15 @@ export class WebsitesService {
     const validated = await this.validatePageInput(website.rootUrl, dto);
     try {
       return await this.prisma.$transaction(async (tx) => {
+        const limits = await tx.user.findUniqueOrThrow({ where: { id: website.createdById ?? user.id }, select: { maxPagesPerWebsite: true, maxActiveSchedules: true } });
+        const pageCount = await tx.websitePage.count({ where: { websiteId } });
+        if (pageCount >= limits.maxPagesPerWebsite) throw new ConflictException("This website has reached its page limit. Contact an administrator to adjust it.");
+        if (website.status === WebsiteStatus.ACTIVE) {
+          const ownerId = website.createdById ?? user.id;
+          const existingSchedules = await this.activeScheduleCountForOwner(tx, ownerId);
+          const requestedSchedules = this.pageScheduleContribution(dto.configuration, dto.enabled ?? true);
+          if (existingSchedules + requestedSchedules > limits.maxActiveSchedules) throw new ConflictException("This page would exceed its owner's active monitoring limit. Ask an administrator to adjust the limit.");
+        }
         const page = await tx.websitePage.create({
           data: {
             websiteId,
@@ -240,8 +356,9 @@ export class WebsitesService {
           },
         });
         if (dto.configuration) await this.saveConfiguration(tx, page.id, dto.configuration);
+        await tx.auditLog.create({ data: { workspaceId: website.workspaceId, actorId: user.id, action: "WEBSITE_PAGE_CREATED", targetType: "WebsitePage", targetId: page.id, details: { websiteId, name: page.name, monitoringConfigured: Boolean(dto.configuration) } } });
         return { page: await tx.websitePage.findUniqueOrThrow({ where: { id: page.id }, include: { monitorConfig: { include: { viewports: { include: { viewport: true } } } }, ignoreRegions: true } }) };
-      });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     } catch (error) {
       this.throwIfUniqueConflict(error, "This page URL is already registered for the website.");
       throw error;
@@ -254,14 +371,29 @@ export class WebsitesService {
     const data: Prisma.WebsitePageUpdateInput = {};
     if (dto.name !== undefined) data.name = dto.name;
     if (dto.enabled !== undefined) data.enabled = dto.enabled;
+    let pageUrlChanged = false;
     if (dto.url !== undefined) {
       const validated = await this.validatePageUrl(website.rootUrl, dto.url);
       data.url = validated;
       data.normalizedUrl = validated;
+      pageUrlChanged = validated !== currentPage.url;
     }
     if (!Object.keys(data).length) throw new BadRequestException("Provide at least one page field to update.");
     try {
-      return { page: await this.prisma.websitePage.update({ where: { id: currentPage.id }, data }) };
+      return await this.prisma.$transaction(async (tx) => {
+        if (dto.enabled === true && !currentPage.enabled && website.status === WebsiteStatus.ACTIVE) {
+          const ownerId = website.createdById ?? user.id;
+          const limits = await tx.user.findUniqueOrThrow({ where: { id: ownerId }, select: { maxActiveSchedules: true } });
+          const currentConfig = await tx.monitorConfig.findUnique({ where: { websitePageId: currentPage.id }, include: { viewports: true } });
+          const nextCount = this.activeScheduleCountForOwner(tx, ownerId);
+          const pageSchedules = currentConfig ? this.monitorConfigurationContribution(currentConfig) : 0;
+          if (await nextCount + pageSchedules > limits.maxActiveSchedules) throw new ConflictException("Resuming this page would exceed its owner's active monitoring limit. Ask an administrator to adjust the limit.");
+        }
+        const page = await tx.websitePage.update({ where: { id: currentPage.id }, data });
+        if (pageUrlChanged) await this.refreshCaptureConfigHash(tx, currentPage.id);
+        await tx.auditLog.create({ data: { workspaceId: website.workspaceId, actorId: user.id, action: "WEBSITE_PAGE_UPDATED", targetType: "WebsitePage", targetId: page.id, details: { websiteId, changedFields: Object.keys(dto) } } });
+        return { page };
+      });
     } catch (error) {
       this.throwIfUniqueConflict(error, "This page URL is already registered for the website.");
       throw error;
@@ -269,24 +401,36 @@ export class WebsitesService {
   }
 
   async removePage(user: AuthenticatedUser, websiteId: string, pageId: string) {
-    await this.findWebsite(user.id, websiteId, true);
+    const website = await this.findWebsite(user.id, websiteId, true);
     await this.prisma.$transaction(async (tx) => {
       await this.screenshots.lockWebsite(tx, websiteId);
       const page = await tx.websitePage.findFirst({ where: { id: pageId, websiteId }, select: { id: true } });
       if (!page) throw new NotFoundException("Website page not found.");
       await this.screenshots.deletePageObjects(tx, websiteId, page.id);
+      await tx.auditLog.create({ data: { workspaceId: website.workspaceId, actorId: user.id, action: "WEBSITE_PAGE_REMOVED", targetType: "WebsitePage", targetId: page.id, details: { websiteId } } });
       await tx.websitePage.delete({ where: { id: page.id } });
     });
     return { status: "deleted" };
   }
 
   async savePageConfiguration(user: AuthenticatedUser, websiteId: string, pageId: string, dto: MonitorConfigurationDto) {
-    await this.findWebsite(user.id, websiteId, true);
+    const website = await this.findWebsite(user.id, websiteId, true);
     await this.findPage(websiteId, pageId);
     try {
-      return await this.prisma.$transaction(async (tx) => ({
-        configuration: await this.saveConfiguration(tx, pageId, dto),
-      }));
+      return await this.prisma.$transaction(async (tx) => {
+        const ownerId = website.createdById ?? user.id;
+        const limits = await tx.user.findUniqueOrThrow({ where: { id: ownerId }, select: { maxActiveSchedules: true } });
+        const previous = await tx.monitorConfig.findUnique({ where: { websitePageId: pageId }, include: { viewports: true } });
+        const configuration = await this.saveConfiguration(tx, pageId, dto);
+        if (website.status === WebsiteStatus.ACTIVE) {
+          const activeSchedules = await this.activeScheduleCountForOwner(tx, ownerId);
+          const priorCount = previous ? this.monitorConfigurationContribution(previous) : 0;
+          const nextCount = this.monitorConfigurationContribution(configuration);
+          if (activeSchedules - priorCount + nextCount > limits.maxActiveSchedules) throw new ConflictException("This configuration would exceed its owner's active monitoring limit. Ask an administrator to adjust the limit.");
+        }
+        await tx.auditLog.create({ data: { workspaceId: website.workspaceId, actorId: user.id, action: "MONITORING_CONFIGURATION_CHANGED", targetType: "WebsitePage", targetId: pageId, details: { websiteId, changedFields: Object.keys(dto) } } });
+        return { configuration };
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
     } catch (error) {
       this.throwIfUniqueConflict(error, "One or more selected viewports are already unavailable.");
       throw error;
@@ -325,15 +469,10 @@ export class WebsitesService {
       throw new BadRequestException("The maintenance window must have valid timestamps and end after its start.");
     }
     const timezone = this.validateTimezone(dto.timezone);
-    const window = await this.prisma.maintenanceWindow.create({
-      data: {
-        workspaceId: website.workspaceId,
-        websiteId: website.id,
-        name: dto.name,
-        startsAt,
-        endsAt,
-        timezone,
-      },
+    const window = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.maintenanceWindow.create({ data: { workspaceId: website.workspaceId, websiteId: website.id, name: dto.name, startsAt, endsAt, timezone } });
+      await tx.auditLog.create({ data: { workspaceId: website.workspaceId, actorId: user.id, action: "MAINTENANCE_WINDOW_CREATED", targetType: "MaintenanceWindow", targetId: created.id, details: { websiteId: website.id, startsAt: startsAt.toISOString(), endsAt: endsAt.toISOString() } } });
+      return created;
     });
     return { maintenanceWindow: window };
   }
@@ -348,24 +487,22 @@ export class WebsitesService {
       throw new BadRequestException("The maintenance window must have valid timestamps and end after its start.");
     }
     const timezone = dto.timezone === undefined ? current.timezone : this.validateTimezone(dto.timezone);
-    const window = await this.prisma.maintenanceWindow.update({
-      where: { id: current.id },
-      data: {
-        ...(dto.name === undefined ? {} : { name: dto.name }),
-        ...(dto.startsAt === undefined ? {} : { startsAt }),
-        ...(dto.endsAt === undefined ? {} : { endsAt }),
-        ...(dto.timezone === undefined ? {} : { timezone }),
-        ...(dto.enabled === undefined ? {} : { enabled: dto.enabled }),
-      },
+    const window = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.maintenanceWindow.update({ where: { id: current.id }, data: { ...(dto.name === undefined ? {} : { name: dto.name }), ...(dto.startsAt === undefined ? {} : { startsAt }), ...(dto.endsAt === undefined ? {} : { endsAt }), ...(dto.timezone === undefined ? {} : { timezone }), ...(dto.enabled === undefined ? {} : { enabled: dto.enabled }) } });
+      await tx.auditLog.create({ data: { workspaceId: current.workspaceId, actorId: user.id, action: "MAINTENANCE_WINDOW_UPDATED", targetType: "MaintenanceWindow", targetId: current.id, details: { changedFields: Object.keys(dto) } } });
+      return updated;
     });
     return { maintenanceWindow: window };
   }
 
   async removeMaintenanceWindow(user: AuthenticatedUser, websiteId: string, windowId: string) {
     await this.findWebsite(user.id, websiteId, true);
-    const current = await this.prisma.maintenanceWindow.findFirst({ where: { id: windowId, websiteId }, select: { id: true } });
+    const current = await this.prisma.maintenanceWindow.findFirst({ where: { id: windowId, websiteId }, select: { id: true, workspaceId: true } });
     if (!current) throw new NotFoundException("Maintenance window not found.");
-    await this.prisma.maintenanceWindow.delete({ where: { id: current.id } });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.auditLog.create({ data: { workspaceId: current.workspaceId, actorId: user.id, action: "MAINTENANCE_WINDOW_REMOVED", targetType: "MaintenanceWindow", targetId: current.id, details: { websiteId } } });
+      await tx.maintenanceWindow.delete({ where: { id: current.id } });
+    });
     return { status: "deleted" };
   }
 
@@ -384,8 +521,13 @@ export class WebsitesService {
       visualIntervalMinutes: dto.visualIntervalMinutes ?? existing?.visualIntervalMinutes ?? 60,
       uptimeEnabled: dto.uptimeEnabled ?? existing?.uptimeEnabled ?? false,
       uptimeIntervalMinutes: dto.uptimeIntervalMinutes ?? existing?.uptimeIntervalMinutes ?? 5,
+      uptimeTimeoutMs: dto.uptimeTimeoutMs ?? existing?.uptimeTimeoutMs ?? 10000,
+      maxRedirects: dto.maxRedirects ?? existing?.maxRedirects ?? 5,
+      maxResponseBytes: dto.maxResponseBytes ?? existing?.maxResponseBytes ?? 1048576,
       keywordEnabled: dto.keywordEnabled ?? existing?.keywordEnabled ?? false,
       keywordIntervalMinutes: dto.keywordIntervalMinutes ?? existing?.keywordIntervalMinutes ?? 5,
+      keywordCaseSensitive: dto.keywordCaseSensitive ?? existing?.keywordCaseSensitive ?? false,
+      keywordMatchMode: dto.keywordMatchMode ?? existing?.keywordMatchMode ?? "ALL",
       fullPage: dto.fullPage ?? existing?.fullPage ?? true,
       waitUntil: dto.waitUntil ?? existing?.waitUntil ?? "networkidle",
       timeoutMs: dto.timeoutMs ?? existing?.timeoutMs ?? 30000,
@@ -399,19 +541,26 @@ export class WebsitesService {
       notifyUptimeIncidents: dto.notifyUptimeIncidents ?? existing?.notifyUptimeIncidents ?? true,
       notifyKeywordFailures: dto.notifyKeywordFailures ?? existing?.notifyKeywordFailures ?? true,
     };
+    const minimumInterval = this.minimumMonitoringIntervalMinutes();
+    if (values.visualEnabled && values.visualIntervalMinutes < minimumInterval) throw new BadRequestException(`Visual monitoring must run at least every ${minimumInterval} minutes.`);
+    if (values.uptimeEnabled && values.uptimeIntervalMinutes < minimumInterval) throw new BadRequestException(`Uptime monitoring must run at least every ${minimumInterval} minutes.`);
+    if (values.keywordEnabled && values.keywordIntervalMinutes < minimumInterval) throw new BadRequestException(`Keyword monitoring must run at least every ${minimumInterval} minutes.`);
     if (values.keywordEnabled && values.requiredKeywords.length === 0) {
       throw new BadRequestException("Add at least one expected keyword before enabling keyword monitoring.");
     }
-    const ignoreSelectors = this.cleanUniqueStrings(dto.ignoreSelectors ?? await this.readIgnoreSelectors(tx, websitePageId));
-    const captureConfigHash = createHash("sha256").update(JSON.stringify({
-      fullPage: values.fullPage,
-      waitUntil: values.waitUntil,
-      timeoutMs: values.timeoutMs,
-      readinessSelector: values.readinessSelector,
-      viewportIds: [...viewportIds].sort(),
-      ignoreSelectors,
-      consentBannerSelectors: values.consentBannerSelectors,
-    })).digest("hex");
+    const previousIgnoreSelectors = existing ? await this.readIgnoreSelectors(tx, websitePageId) : [];
+    const ignoreSelectors = this.cleanUniqueStrings(dto.ignoreSelectors ?? previousIgnoreSelectors);
+    const captureSettingsChanged = !existing
+      || !existing.captureConfigHash
+      || existing.fullPage !== values.fullPage
+      || existing.waitUntil !== values.waitUntil
+      || existing.timeoutMs !== values.timeoutMs
+      || existing.readinessSelector !== values.readinessSelector
+      || !this.sameStringSet(previousIgnoreSelectors, ignoreSelectors)
+      || !this.sameStringSet(existing.consentBannerSelectors, values.consentBannerSelectors);
+    const captureConfigHash = captureSettingsChanged
+      ? await this.captureConfigurationHashFor(tx, websitePageId, values, ignoreSelectors)
+      : existing.captureConfigHash;
     const create: Prisma.MonitorConfigCreateInput = {
       websitePage: { connect: { id: websitePageId } },
       ...values,
@@ -436,6 +585,48 @@ export class WebsitesService {
     return { ...configuration, visualAlertPercent: configuration.diffThreshold * 100, ignoreSelectors };
   }
 
+  private pageScheduleContribution(configuration: MonitorConfigurationDto | undefined, pageEnabled = true): number {
+    if (!configuration || !pageEnabled) return 0;
+    return ((configuration.visualEnabled ?? true) ? (configuration.viewportIds?.length ?? builtInViewportKeys.length) : 0)
+      + Number(configuration.uptimeEnabled ?? false)
+      + Number(configuration.keywordEnabled ?? false);
+  }
+
+  private monitorConfigurationContribution(configuration: { visualEnabled: boolean; uptimeEnabled: boolean; keywordEnabled: boolean; viewports: unknown[] }): number {
+    return (configuration.visualEnabled ? configuration.viewports.length : 0) + Number(configuration.uptimeEnabled) + Number(configuration.keywordEnabled);
+  }
+
+  private async activeScheduleCountForOwner(tx: DatabaseSession, ownerId: string): Promise<number> {
+    const websites = await tx.website.findMany({
+      where: { createdById: ownerId, status: WebsiteStatus.ACTIVE, authorizationRecord: { not: null }, authorizationAcknowledgedAt: { not: null } },
+      select: {
+        domainMonitoringEnabled: true,
+        certificateMonitoringEnabled: true,
+        pages: { where: { enabled: true }, select: { monitorConfig: { select: { visualEnabled: true, uptimeEnabled: true, keywordEnabled: true, viewports: { select: { viewportId: true } } } } } },
+      },
+    });
+    let total = 0;
+    for (const website of websites) {
+      total += Number(website.domainMonitoringEnabled) + Number(website.certificateMonitoringEnabled);
+      for (const page of website.pages) if (page.monitorConfig) total += this.monitorConfigurationContribution(page.monitorConfig);
+    }
+    return total;
+  }
+
+  private async websiteScheduleContribution(tx: DatabaseSession, websiteId: string): Promise<number> {
+    const website = await tx.website.findUniqueOrThrow({
+      where: { id: websiteId },
+      select: {
+        domainMonitoringEnabled: true,
+        certificateMonitoringEnabled: true,
+        pages: { where: { enabled: true }, select: { monitorConfig: { select: { visualEnabled: true, uptimeEnabled: true, keywordEnabled: true, viewports: { select: { viewportId: true } } } } } },
+      },
+    });
+    let total = Number(website.domainMonitoringEnabled) + Number(website.certificateMonitoringEnabled);
+    for (const page of website.pages) if (page.monitorConfig) total += this.monitorConfigurationContribution(page.monitorConfig);
+    return total;
+  }
+
   private async defaultViewportIds(tx: DatabaseSession): Promise<string[]> {
     const viewports = await tx.viewport.findMany({ where: { key: { in: [...builtInViewportKeys] }, isBuiltIn: true }, select: { id: true } });
     if (viewports.length !== builtInViewportKeys.length) {
@@ -447,6 +638,53 @@ export class WebsitesService {
   private async readIgnoreSelectors(tx: DatabaseSession, websitePageId: string): Promise<string[]> {
     const regions = await tx.ignoreRegion.findMany({ where: { websitePageId, selector: { not: null } }, select: { selector: true }, orderBy: { createdAt: "asc" } });
     return regions.flatMap(({ selector }) => selector ? [selector] : []);
+  }
+
+  private async captureConfigurationHashFor(
+    tx: DatabaseSession,
+    websitePageId: string,
+    configuration: Pick<CaptureConfigurationFingerprintInput, "fullPage" | "waitUntil" | "timeoutMs" | "readinessSelector" | "consentBannerSelectors">,
+    ignoreSelectors: string[],
+  ): Promise<string> {
+    const page = await tx.websitePage.findUnique({
+      where: { id: websitePageId },
+      select: { url: true, website: { select: { rootUrl: true, monitoringTimezone: true } } },
+    });
+    if (!page) throw new NotFoundException("Website page not found.");
+    return captureConfigurationHash({
+      pageUrl: page.url,
+      authorizedRootUrl: page.website.rootUrl,
+      timezone: page.website.monitoringTimezone,
+      fullPage: configuration.fullPage,
+      waitUntil: configuration.waitUntil,
+      timeoutMs: configuration.timeoutMs,
+      readinessSelector: configuration.readinessSelector,
+      ignoreSelectors,
+      consentBannerSelectors: configuration.consentBannerSelectors,
+    });
+  }
+
+  private async refreshCaptureConfigHash(tx: DatabaseSession, websitePageId: string): Promise<void> {
+    const configuration = await tx.monitorConfig.findUnique({ where: { websitePageId } });
+    if (!configuration) return;
+    const ignoreSelectors = await this.readIgnoreSelectors(tx, websitePageId);
+    const captureConfigHash = await this.captureConfigurationHashFor(tx, websitePageId, configuration, ignoreSelectors);
+    if (captureConfigHash !== configuration.captureConfigHash) {
+      await tx.monitorConfig.update({ where: { websitePageId }, data: { captureConfigHash } });
+    }
+  }
+
+  private async refreshWebsiteCaptureConfigHashes(tx: DatabaseSession, websiteId: string): Promise<void> {
+    const configurations = await tx.monitorConfig.findMany({
+      where: { websitePage: { websiteId } },
+      select: { websitePageId: true },
+    });
+    for (const { websitePageId } of configurations) await this.refreshCaptureConfigHash(tx, websitePageId);
+  }
+
+  private sameStringSet(left: string[], right: string[]): boolean {
+    const normalize = (values: string[]) => [...new Set(values)].sort();
+    return JSON.stringify(normalize(left)) === JSON.stringify(normalize(right));
   }
 
   private async validatePageInput(rootUrl: string, dto: CreateWebsitePageDto) {
@@ -528,11 +766,45 @@ export class WebsitesService {
 
   private domainInterval(value: number): number {
     if (!DOMAIN_INTERVALS.some((interval) => interval === value)) throw new BadRequestException("Choose a supported domain or certificate monitoring interval.");
+    const minimum = this.minimumMonitoringIntervalMinutes();
+    if (value < minimum) throw new BadRequestException(`Domain and certificate monitoring must run at least every ${minimum} minutes.`);
     return value;
+  }
+
+  private minimumMonitoringIntervalMinutes(): number {
+    return this.config.get<number>("MIN_MONITORING_INTERVAL_MINUTES", 5);
   }
 
   private cleanUniqueStrings(values: string[]): string[] {
     return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
+  }
+
+  private cleanReminderDays(values: number[]): number[] {
+    const days = [...new Set(values.filter((value) => Number.isInteger(value) && value >= 1 && value <= 365))].sort((a, b) => b - a);
+    if (!days.length || days.length > 12) throw new BadRequestException("Choose between one and twelve reminder milestones from 1 to 365 days.");
+    return days;
+  }
+
+  private async prepareDomainReminderEvents(tx: DatabaseSession, websiteId: string, domain: string, expiresAt: Date, reminderDays: number[], now: Date): Promise<void> {
+    const allowedMilestones = [...reminderDays.map((days) => `DAYS_${days}`), "EXPIRED"];
+    await tx.domainReminderEvent.updateMany({
+      where: { websiteId, domain, cancelledAt: null, OR: [{ expiresAt: { not: expiresAt } }, { milestone: { notIn: allowedMilestones } }] },
+      data: { cancelledAt: now },
+    });
+    const candidates = reminderDays.map((days) => ({ milestone: `DAYS_${days}`, remindAt: new Date(expiresAt.getTime() - days * 24 * 60 * 60 * 1000) }));
+    const future = candidates.filter(({ remindAt }) => remindAt > now);
+    const due = candidates.filter(({ remindAt }) => remindAt <= now).sort((left, right) => Number(left.milestone.slice(5)) - Number(right.milestone.slice(5)))[0];
+    const events = expiresAt <= now
+      ? [{ websiteId, domain, expiresAt, milestone: "EXPIRED", remindAt: now }]
+      : [...future, ...(due ? [{ ...due, remindAt: now }] : [])].map(({ milestone, remindAt }) => ({ websiteId, domain, expiresAt, milestone, remindAt }));
+    if (expiresAt > now) events.push({ websiteId, domain, expiresAt, milestone: "EXPIRED", remindAt: expiresAt });
+    for (const event of events) {
+      await tx.domainReminderEvent.upsert({
+        where: { websiteId_domain_expiresAt_milestone: { websiteId, domain, expiresAt, milestone: event.milestone } },
+        create: event,
+        update: { remindAt: event.remindAt, cancelledAt: null },
+      });
+    }
   }
 
   private serializeWebsite<T extends { storageQuotaBytes: bigint }>(website: T): Omit<T, "storageQuotaBytes"> & { storageQuotaBytes: string } {

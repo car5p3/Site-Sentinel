@@ -4,9 +4,10 @@ import { OutboundUrlSecurityService } from "../security/outbound-url-security.se
 import { VisualCaptureQueueService } from "./visual-capture-queue.service";
 import { VisualCapturesController } from "./visual-captures.controller";
 import { VisualCapturesService } from "./visual-captures.service";
+import { SecurityModule } from "../security/security.module";
 
 @Module({
-  imports: [PrismaModule],
+  imports: [PrismaModule, SecurityModule],
   controllers: [VisualCapturesController],
   providers: [VisualCapturesService, VisualCaptureQueueService, OutboundUrlSecurityService],
 })

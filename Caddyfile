@@ -1,0 +1,38 @@
+{
+	admin 127.0.0.1:2019
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	@api path /api /api/*
+	handle @api {
+		reverse_proxy api:4000
+	}
+
+	handle {
+		reverse_proxy web:3000
+	}
+}
+
+{$STORAGE_DOMAIN} {
+	@authorizedPrivateScreenshot {
+		method GET
+		query X-Amz-Signature=*
+	}
+	handle @authorizedPrivateScreenshot {
+		reverse_proxy object-store:8333 {
+			header_up Host {host}
+		}
+	}
+	handle {
+		respond "Not found" 404
+	}
+}

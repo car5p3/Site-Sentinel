@@ -1,1 +1,11 @@
-{ "extends": "../../tsconfig.base.json", "compilerOptions": { "module": "commonjs", "noEmit": true, "rootDir": "src" }, "include": ["src/**/*.ts"] }
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "declaration": true,
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts"]
+}

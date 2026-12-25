@@ -4,7 +4,7 @@ import { UserRole, type User, type UserRole as UserRoleType } from "@sitesentine
 import type { Request } from "express";
 import { MailService } from "../mail/mail.service";
 import { PrismaService } from "@sitesentinel/database";
-import { PASSWORD_RESET_LIFETIME_MS, SESSION_LIFETIME_MS } from "./auth.constants";
+import { PASSWORD_RESET_LIFETIME_MS, SESSION_IDLE_LIFETIME_MS, SESSION_LIFETIME_MS } from "./auth.constants";
 import { AuthRateLimitService } from "./auth-rate-limit.service";
 import {
   createOpaqueToken,
@@ -61,7 +61,7 @@ export class AuthService {
     const expiresAt = new Date(now.getTime() + SESSION_LIFETIME_MS);
 
     try {
-      const user = await this.prisma.$transaction(async (transaction) => {
+      const result = await this.prisma.$transaction(async (transaction) => {
         const createdUser = await transaction.user.create({
           data: {
             email,
@@ -90,10 +90,11 @@ export class AuthService {
             userAgent: this.userAgent(request),
           },
         });
-        return createdUser;
+        await transaction.auditLog.create({ data: { actorId: createdUser.id, action: "AUTH_REGISTERED", targetType: "User", targetId: createdUser.id, ipAddress: this.requestIp(request), userAgent: this.userAgent(request) ?? null } });
+        return { user: createdUser, workspaceId: workspace.id };
       });
 
-      return { user: this.publicUser(user), session: { token, expiresAt } };
+      return { user: this.publicUser(result.user), session: { token, expiresAt } };
     } catch (error) {
       if (this.isUniqueConstraintError(error)) throw new ConflictException("An account with this email already exists.");
       throw error;
@@ -113,6 +114,13 @@ export class AuthService {
     }
 
     if (!user || !user.passwordHash || user.disabledAt || !validPassword) {
+      await this.prisma.auditLog.create({ data: {
+        action: "AUTH_LOGIN_FAILED",
+        targetType: "Authentication",
+        targetId: user?.id ?? null,
+        ipAddress: this.requestIp(request),
+        userAgent: this.userAgent(request) ?? null,
+      } });
       throw new UnauthorizedException("Email or password is incorrect.");
     }
 
@@ -120,15 +128,18 @@ export class AuthService {
     const token = createOpaqueToken();
     const now = new Date();
     const expiresAt = new Date(now.getTime() + SESSION_LIFETIME_MS);
-    await this.prisma.session.create({
-      data: {
-        userId: user.id,
-        tokenHash: hashOpaqueToken(token, this.sessionSecret),
-        expiresAt,
-        lastSeenAt: now,
-        ipAddress: this.requestIp(request),
-        userAgent: this.userAgent(request),
-      },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.session.create({
+        data: {
+          userId: user.id,
+          tokenHash: hashOpaqueToken(token, this.sessionSecret),
+          expiresAt,
+          lastSeenAt: now,
+          ipAddress: this.requestIp(request),
+          userAgent: this.userAgent(request),
+        },
+      });
+      await tx.auditLog.create({ data: { actorId: user.id, action: "AUTH_LOGIN_SUCCEEDED", targetType: "User", targetId: user.id, ipAddress: this.requestIp(request), userAgent: this.userAgent(request) ?? null } });
     });
     return { user: this.publicUser(user), session: { token, expiresAt } };
   }
@@ -141,6 +152,12 @@ export class AuthService {
     const now = new Date();
     if (!session || session.revokedAt || session.expiresAt <= now || session.user.disabledAt) return null;
 
+    if (!session.lastSeenAt || now.getTime() - session.lastSeenAt.getTime() > SESSION_IDLE_LIFETIME_MS) {
+      await this.prisma.session.updateMany({ where: { id: session.id, revokedAt: null }, data: { revokedAt: now } });
+      await this.prisma.auditLog.create({ data: { actorId: session.userId, action: "AUTH_SESSION_IDLE_EXPIRED", targetType: "Session", targetId: session.id } });
+      return null;
+    }
+
     if (!session.lastSeenAt || now.getTime() - session.lastSeenAt.getTime() > 5 * 60 * 1000) {
       await this.prisma.session.updateMany({
         where: { id: session.id, revokedAt: null, expiresAt: { gt: now } },
@@ -151,16 +168,16 @@ export class AuthService {
   }
 
   async logout(userId: string, sessionId: string): Promise<void> {
-    await this.prisma.session.updateMany({
-      where: { id: sessionId, userId, revokedAt: null },
-      data: { revokedAt: new Date() },
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.session.updateMany({ where: { id: sessionId, userId, revokedAt: null }, data: { revokedAt: new Date() } });
+      await tx.auditLog.create({ data: { actorId: userId, action: "AUTH_LOGOUT", targetType: "Session", targetId: sessionId, details: { revoked: updated.count === 1 } } });
     });
   }
 
   async logoutAll(userId: string): Promise<void> {
-    await this.prisma.session.updateMany({
-      where: { userId, revokedAt: null },
-      data: { revokedAt: new Date() },
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
+      await tx.auditLog.create({ data: { actorId: userId, action: "AUTH_LOGOUT_ALL", targetType: "User", targetId: userId, details: { revokedSessions: updated.count } } });
     });
   }
 
@@ -218,6 +235,7 @@ export class AuthService {
         where: { userId: user.id, revokedAt: null },
         data: { revokedAt: now },
       });
+      await transaction.auditLog.create({ data: { actorId: user.id, action: "AUTH_PASSWORD_RESET_SUCCEEDED", targetType: "User", targetId: user.id } });
     });
   }
 

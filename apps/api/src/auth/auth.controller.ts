@@ -3,7 +3,7 @@ import { ConfigService } from "@nestjs/config";
 import { ApiCookieAuth, ApiOperation, ApiResponse, ApiTags } from "@nestjs/swagger";
 import type { Response } from "express";
 import { AuthService } from "./auth.service";
-import { SESSION_COOKIE_NAME } from "./auth.constants";
+import { sessionCookieName } from "./auth.constants";
 import { CurrentUser } from "./decorators/current-user.decorator";
 import { Public } from "./decorators/public.decorator";
 import type { AuthenticatedRequest, AuthenticatedUser } from "./auth.types";
@@ -16,12 +16,14 @@ import { ResetPasswordDto } from "./dto/reset-password.dto";
 @Controller("auth")
 export class AuthController {
   private readonly secureCookie: boolean;
+  private readonly cookieName: string;
 
   constructor(
     private readonly auth: AuthService,
     config: ConfigService,
   ) {
     this.secureCookie = config.get<string>("NODE_ENV") === "production";
+    this.cookieName = sessionCookieName(this.secureCookie);
   }
 
   @Public()
@@ -96,7 +98,7 @@ export class AuthController {
   }
 
   private setSessionCookie(response: Response, token: string, expiresAt: Date): void {
-    response.cookie(SESSION_COOKIE_NAME, token, {
+    response.cookie(this.cookieName, token, {
       httpOnly: true,
       secure: this.secureCookie,
       sameSite: "lax",
@@ -106,7 +108,7 @@ export class AuthController {
   }
 
   private clearSessionCookie(response: Response): void {
-    response.clearCookie(SESSION_COOKIE_NAME, {
+    response.clearCookie(this.cookieName, {
       httpOnly: true,
       secure: this.secureCookie,
       sameSite: "lax",

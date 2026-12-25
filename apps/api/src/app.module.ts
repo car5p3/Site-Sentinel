@@ -10,6 +10,17 @@ import { WebsitesModule } from "./websites/websites.module";
 import { StorageModule } from "./storage/storage.module";
 import { InternalWorkerModule } from "./internal/internal-worker.module";
 import { VisualCapturesModule } from "./visual-captures/visual-captures.module";
+import { BaselinesModule } from "./baselines/baselines.module";
+import { VisualComparisonsModule } from "./visual-comparisons/visual-comparisons.module";
+import { UptimeModule } from "./uptime/uptime.module";
+import { DomainExpirationModule } from "./domain-expiration/domain-expiration.module";
+import { CertificatesModule } from "./certificates/certificates.module";
+import { MonitoringJobsModule } from "./monitoring-jobs/monitoring-jobs.module";
+import { IncidentsModule } from "./incidents/incidents.module";
+import { NotificationsModule } from "./notifications/notifications.module";
+import { AnalyticsModule } from "./analytics/analytics.module";
+import { SettingsModule } from "./settings/settings.module";
+import { SecurityModule } from "./security/security.module";
 
 @Module({
   imports: [
@@ -19,6 +30,17 @@ import { VisualCapturesModule } from "./visual-captures/visual-captures.module";
     WebsitesModule,
     StorageModule,
     VisualCapturesModule,
+    BaselinesModule,
+    VisualComparisonsModule,
+    UptimeModule,
+    DomainExpirationModule,
+    CertificatesModule,
+    MonitoringJobsModule,
+    IncidentsModule,
+    NotificationsModule,
+    AnalyticsModule,
+    SettingsModule,
+    SecurityModule,
     InternalWorkerModule,
     AdminModule,
     HealthModule,

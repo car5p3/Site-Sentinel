@@ -1,6 +1,6 @@
 # SiteSentinel
 
-SiteSentinel is a self-hosted workspace for authorized website visual regression and domain monitoring. Phases 1–5 established the monorepo, infrastructure, authentication, website configuration and private screenshot storage. Phase 6 adds an isolated Playwright capture service and manual capture workflow. Phase 7 compares captures to matching approved baselines with Pixelmatch and stores private diff artifacts. Baseline review and recurring schedules remain future work.
+SiteSentinel is a self-hosted workspace for authorized website monitoring. Phases 1–14 provide the monorepo, authenticated monitoring, private screenshots, isolated visual capture and comparison, baselines, uptime/domain/TLS checks, scheduling, incidents and encrypted notifications. Phases 15–17 add database-backed analytics, administration and user settings. Phases 18–20 harden the application, refine the UI, and add testing/evaluation reports. Phase 21 provides production Docker images, a Caddy-fronted Compose stack, safe deployment and backup scripts, a VPS guide, and CI with a manually approved deployment path. Phase 22 consolidates the final requirement audit, local acceptance evidence, user/operator documentation and academic handover; external production checks remain explicit release gates.
 
 ## Requirements
 
@@ -42,7 +42,7 @@ The web app is at `http://localhost:3000`, API docs at `http://localhost:4000/ap
 - To create the first administrator, run `npm run admin:create` from a terminal attached to the intended database. The CLI prompts for credentials without placing the password in shell history and refuses to run after an administrator already exists.
 - Unsafe API requests require the configured `WEB_ORIGIN`; CORS uses credentials. Authenticated server pages validate sessions against the API before rendering. The API also checks authorization for workspace and admin endpoints.
 
-Configure `WEB_ORIGIN`, `NEXT_PUBLIC_API_URL`, `API_INTERNAL_URL`, `API_TRUST_PROXY_HOPS`, `SESSION_SECRET`, SMTP and storage variables from the relevant environment template. Storage uses `S3_ENDPOINT`, `S3_PRESIGNED_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` and `S3_FORCE_PATH_STYLE`. Keep `S3_ADMIN_PASSWORD` separate from S3 API credentials. Image and retention controls are `STORAGE_MAX_OBJECT_BYTES`, `STORAGE_MAX_IMAGE_WIDTH`, `STORAGE_MAX_IMAGE_HEIGHT`, `STORAGE_MAX_IMAGE_PIXELS`, `STORAGE_SIGNED_URL_TTL_SECONDS`, `STORAGE_DEFAULT_WEBSITE_QUOTA_BYTES`, `SCREENSHOT_RETENTION_DAYS`, `DIFFERENCE_IMAGE_RETENTION_DAYS`, `TEMPORARY_OBJECT_RETENTION_HOURS`, `MONITORING_JOB_RETENTION_DAYS` and `STORAGE_CLEANUP_BATCH_SIZE`. In production, point the private `S3_ENDPOINT` at the Compose service and `S3_PRESIGNED_ENDPOINT` at the future HTTPS host routed to that service. The production API rejects missing storage credentials. Configure a real SMTP relay before enabling password recovery for real users.
+Configure `WEB_ORIGIN`, `NEXT_PUBLIC_API_URL`, `API_INTERNAL_URL`, `API_TRUST_PROXY_HOPS`, `SESSION_SECRET`, SMTP and storage variables from the relevant environment template. Storage uses `S3_ENDPOINT`, `S3_PRESIGNED_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` and `S3_FORCE_PATH_STYLE`. Keep `S3_ADMIN_PASSWORD` separate from S3 API credentials. Image and retention controls are `STORAGE_MAX_OBJECT_BYTES`, `STORAGE_MAX_IMAGE_WIDTH`, `STORAGE_MAX_IMAGE_HEIGHT`, `STORAGE_MAX_IMAGE_PIXELS`, `STORAGE_SIGNED_URL_TTL_SECONDS`, `STORAGE_DEFAULT_WEBSITE_QUOTA_BYTES`, `SCREENSHOT_RETENTION_DAYS`, `DIFFERENCE_IMAGE_RETENTION_DAYS`, `TEMPORARY_OBJECT_RETENTION_HOURS`, `MONITORING_JOB_RETENTION_DAYS` and `STORAGE_CLEANUP_BATCH_SIZE`. In production, point `S3_ENDPOINT` at the private Compose object store and `S3_PRESIGNED_ENDPOINT` at the Caddy HTTPS storage hostname routed to that store. The production API rejects missing storage credentials. Configure a real SMTP relay before enabling password recovery for real users.
 
 ## Websites and monitoring configuration
 
@@ -50,8 +50,9 @@ Configure `WEB_ORIGIN`, `NEXT_PUBLIC_API_URL`, `API_INTERNAL_URL`, `API_TRUST_PR
 - `/websites/[id]` manages pages within the exact authorized origin and root path. `/websites/[id]/settings` configures each page independently, website-level domain/SSL preferences, timezone, maintenance windows, built-in viewport presets and resource-bounded custom dimensions.
 - Website creation requires the owner/written authorization acknowledgement. The acknowledgement record and timestamp are stored. Changing the authorized root requires confirmation again; existing pages must remain in the new scope.
 - Page configuration is stored per page. `Run Visual Check` queues an explicit BullMQ job and captures the selected viewports; it does not start recurring monitoring.
+- `/uptime` and each website detail page show real HTTP/HTTPS check history. `Run Uptime Check` queues a lightweight request through a dedicated BullMQ worker; the worker does not launch Chromium. Response bodies are held only up to the configured keyword-read limit and are never persisted. Three consecutive failed logical checks open one outage, and the next successful check resolves it.
 - URLs must use HTTP(S), standard ports and public DNS results. The API validates registration and queue requests. The browser validates navigation and subresources, while the restricted egress proxy re-resolves and pins each HTTP request or HTTPS tunnel and rejects non-public DNS results, unauthorized origins and unsafe ports. The browser container can reach only that proxy for outbound connections.
-- One-time maintenance windows are persisted in UTC with an IANA timezone. Recurring schedules and maintenance suppression are not executed yet.
+- One-time maintenance windows are persisted in UTC with an IANA timezone. A check that starts inside an enabled window is recorded as `MAINTENANCE`, does not open or update an outage, and is excluded from uptime check percentages and downtime totals. Uptime percentages use successful non-maintenance checks divided by all non-maintenance checks in the selected window. Recurring monitoring is materialized from configured intervals by the persistent Phase 12 schedulers; recurring maintenance-window rules are not supported.
 
 PostgreSQL and Redis are available to local processes on `127.0.0.1:5432` and `127.0.0.1:6379`. The authenticated S3 API is bound to `127.0.0.1:8333`; storage administration and internal component ports are not published. Check service health with `docker compose -f compose.yaml -f compose.dev.yaml ps`.
 
@@ -64,7 +65,7 @@ PostgreSQL and Redis are available to local processes on `127.0.0.1:5432` and `1
 - `GET /api/v1/websites/:websiteId/screenshots/:screenshotId` returns safe metadata; `GET .../download-url` returns a signed URL after membership and record ownership checks. Signed URLs default to 60 seconds and cannot exceed 300 seconds. `DELETE .../screenshots/:screenshotId` is idempotent and rejects baseline objects.
 - Screenshot metadata, checksums and byte counts live in PostgreSQL; image bytes do not. Uploads reserve quota before writing an object. A failed database write triggers object deletion; failed compensation is recorded in `orphaned_storage_objects` for retry. Retention deletion is safe to repeat.
 - Website and page removal also cleans their object keys before PostgreSQL cascades metadata. The operation holds the website lock, rejects active upload reservations and leaves database rows intact when the object store is unavailable.
-- Ordinary screenshots and difference images default to 30 days, processing objects to 24 hours, and completed monitoring job rows to 90 days. Baseline purpose objects and any screenshot referenced by a baseline are protected. The cleanup service is ready for scheduled invocation in Phase 12 and is intentionally not scheduled yet.
+- Ordinary screenshots and difference images default to 30 days, processing objects to 24 hours, and completed monitoring job rows to 90 days. Baseline purpose objects and any screenshot referenced by a baseline are protected. Daily cleanup is scheduled by the Phase 12 worker and records counts and reclaimed bytes; baseline-linked screenshots remain protected.
 - The trusted worker uploads PNG bytes to an HMAC-authenticated internal API route. The route checks the active capture job, selected viewport and final URL scope before using `ScreenshotStorageService`; no public arbitrary-key upload endpoint exists.
 
 ## Manual visual capture
@@ -74,7 +75,7 @@ PostgreSQL and Redis are available to local processes on `127.0.0.1:5432` and `1
 - The browser receives only its HMAC service token and temporary proxy session control secret. It has no database, Redis or object-storage credentials. `compose.capture.yaml` gives it a dedicated bridge and an enforced output firewall; only a separate proxy with per-capture credentials can connect to public targets. In local development the browser control port is loopback-bound. In production the proxy and browser have no public binding; the current host-run worker can reach the browser only through a loopback mapping.
 - The proxy and browser fail closed if their tokens, DNS checks, network proxy or firewall setup are unavailable. The proxy permits only standard public HTTP/HTTPS destinations and the registered website origin. Browser requests are limited to GET/HEAD and an explicit page scope; there is no crawler, login bypass, bot protection bypass or vulnerability scan.
 - Add the capture secrets and limits from `.env.example` or `.env.production.example`: the browser service token, proxy-control token and worker-to-API token must each be unique 32-character-or-longer secrets. Compose supplies the proxy address inside the browser network.
-- The worker compares each captured viewport against the approved baseline matching its page, viewport and capture configuration. Without a matching approved baseline, the persisted result is `NO_BASELINE`; captures are never promoted automatically.
+- The worker compares each captured viewport against the active baseline matching its page, viewport and capture configuration. A first capture or changed capture result creates a pending review candidate. Without a matching active baseline, the persisted result is `NO_BASELINE`; captures are never promoted automatically.
 
 ## Visual comparison
 
@@ -82,8 +83,18 @@ PostgreSQL and Redis are available to local processes on `127.0.0.1:5432` and `1
 - Comparisons record total, compared, ignored and changed pixels; percentage changed; elapsed time; applied thresholds; result; and clustered affected-region boxes. Dynamic selector masks are captured as bounded pixel rectangles and removed from the comparison denominator.
 - Different image dimensions return `SIZE_MISMATCH` without resizing either source. Invalid, corrupt and fully masked inputs return `COMPARISON_FAILED` with a stable error classification.
 - Comparisons with changed pixels save a transparent difference image and a highlighted overlay in private storage. The website detail panel displays the comparison summary and uses the existing authorized short-lived screenshot URLs to preview either artifact.
-- Results above the alert threshold publish a durable `visual-comparison-events` BullMQ event for future incident processing. The queue producer exists; incident processing and notifications are not implemented in this phase.
-- Baseline candidate approval, rejection, version history and rollback remain future work. Existing baseline records are only read; the comparison engine never changes them.
+- Results above the alert threshold publish durable `visual-comparison-events` jobs. The incident pipeline deduplicates visual incidents, records their timeline and writes a transactional notification outbox event.
+- `/baselines` supports candidate approval/rejection, compatible version history and restore as a new active version. `/visual-changes` lists filterable comparison history, and `/comparisons/[id]` provides side-by-side, slider, difference and overlay views with zoom, pan, fullscreen and review controls. Approval transitions and review actions are recorded in the workspace audit log.
+
+## Notifications
+
+- `/notifications` lets workspace writers add, edit, enable, disable and remove SMTP email, Slack incoming webhook, Discord webhook and generic HTTP webhook channels. Each channel can target selected websites and incident event types and has a configurable cooldown. Channel updates can replace saved secrets; leaving a secret field empty keeps its encrypted value. Use the SMTP credential removal checkbox to clear saved SMTP authentication. For generic webhook headers, leave the editor blank to preserve saved values or enter `{}` to clear them.
+- Set `NOTIFICATION_ENCRYPTION_KEY` before creating channels. Generate one with `openssl rand -hex 32`, keep it in the private environment file, and use the same key in API and worker processes. AES-256-GCM authenticated encryption protects each channel configuration. The API returns only safe summaries and configured/not-configured flags. Keep the key backed up securely; changing it without an explicit re-encryption procedure makes existing channel configurations unreadable.
+- Configure email through the channel form with the SMTP host, port, TLS setting, sender, recipient and optional paired username/password. The worker resolves and pins a public SMTP destination; standard SMTP ports 25, 465 and 587 are allowed. Local development can use the included Mailpit receiver at `127.0.0.1:1025` (use host `mailpit` from the Compose worker network). Password recovery continues using the separate global `SMTP_*` settings.
+- Slack and Discord channels require their official incoming webhook host on HTTPS port 443. Generic webhooks must use a public HTTP/HTTPS destination on standard ports. Production `WEB_ORIGIN` must use HTTPS. The worker re-resolves and pins destinations, blocks internal, loopback, link-local and reserved addresses, verifies TLS, limits provider timeouts and does not follow redirects. Webhook URLs, custom headers and SMTP credentials are encrypted at rest and never returned to the frontend or written to logs.
+- Incident creation, recovery and expiry reminders enter the durable notification outbox. Deliveries are deduplicated per outbox event and channel, filtered by website and event preference, and cooldown-suppressed when a matching event was recently pending, sent or failed. BullMQ retries temporary failures with bounded exponential backoff; invalid provider configuration is marked failed. Delivery attempts and sanitized failure codes remain in history, and workspace writers can request a manual retry for a failed delivery.
+- **Test send** is an explicit action and queues one real message to the configured destination. It is not triggered while loading or saving settings. For local testing, configure Mailpit as a channel and inspect `http://localhost:8025`. Worker automated tests use a local SMTP catcher and loopback webhook receiver through test-only injected resolvers. No external notification was sent as part of development or automated tests. Perform final live verification only after configuring an authorized real destination and intentionally pressing **Test send**.
+- Keep real provider credentials out of source control and logs. Store channel credentials in the encrypted channel configuration, not `.env`. Keep `NOTIFICATION_DELIVERY_CONCURRENCY` at the default 5 initially; tune it only after observing provider rate limits and worker capacity.
 
 Stop development services without deleting persistent data:
 
@@ -101,6 +112,8 @@ Run repository lint, TypeScript checks, unit/integration suite and production bu
 npm run lint
 npm run typecheck
 npm test
+npm run test:e2e
+npm run demo:acceptance
 npm run build
 ```
 
@@ -118,7 +131,7 @@ npm run test:integration
 npm run infra:down:test
 ```
 
-Tests use unique account/workspace fixtures and do not drop schemas or remove volumes. API integration tests exercise registration, login, session expiry and revocation, role and workspace access, rate limiting, Origin-based CSRF checks, password reset and private storage ownership/retention behavior. Storage integration uploads a generated PNG to the isolated test SeaweedFS service and verifies download, metadata, deletion and signed URL expiry. The reset email sender is replaced by a test capture; use Mailpit for manual SMTP verification.
+Tests use unique account/workspace fixtures and do not drop schemas or remove volumes. API integration tests exercise registration, login, session expiry and revocation, role and workspace access, rate limiting, Origin-based CSRF checks, password reset and private storage ownership/retention behavior. Storage integration uploads a generated PNG to the isolated test SeaweedFS service and verifies download, metadata, deletion and signed URL expiry. The reset email sender is replaced by a test capture; notification worker tests use local SMTP/webhook receivers and do not contact real provider services.
 
 ## Environment separation
 
@@ -127,24 +140,39 @@ Tests use unique account/workspace fixtures and do not drop schemas or remove vo
 - **Staging:** use separate staging values and credentials in an ignored `.env.staging`, set `COMPOSE_ENV=staging`, and use `compose.yaml` with `compose.production.yaml` and `compose.capture.yaml`.
 - **Production:** copy `.env.production.example` to a private `.env.production`, set unique random credentials (URL-encode reserved characters in database/Redis URLs), and replace the example host/origin. Compose publishes no database, Redis, S3 or storage administration ports.
 
-Start the Phase 2 production infrastructure on Linux:
-
-```sh
-docker compose --env-file .env.production -f compose.yaml -f compose.production.yaml -f compose.capture.yaml up -d --build
-```
-
-The production Compose files intentionally contain infrastructure plus the isolated browser/proxy only; they do not publish database, Redis, S3 or proxy ports. The browser control service has a localhost-only mapping for the current host-run worker. The web, API, worker and Caddy release containers and a production migration runner are still future deployment work. Run `npm run db:migrate:deploy` from an API release container attached to the private Compose network when that image is introduced.
-
-Keep production and staging data volumes separate with their distinct `COMPOSE_ENV` project names. Back up PostgreSQL and object-store volumes to an independent system and verify restores. Named volumes provide persistence across container recreation but do not provide host-failure redundancy.
+Production now runs the web app, API, worker, isolated browser and egress proxy, PostgreSQL, Redis, private object storage, Caddy and a one-shot migration service. Only Caddy publishes 80/443 TCP and UDP 443; persistent PostgreSQL, Redis, object storage and Caddy certificate/config volumes are named and environment-scoped. The supported VPS setup, firewall, secret, CI protection, health, update, rollback, backup and restore procedures are in the [Ubuntu VPS deployment guide](docs/deployment-vps-ubuntu.md). Do not use development Compose files on the production host.
 
 ## Storage choice
 
 The object-store service uses the pinned `chrislusf/seaweedfs:4.58` image. SeaweedFS provides the S3-compatible API and is designed for self-hosted operation, including a single-node deployment. The `S3_BUCKET`, `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` values configure a private authenticated bucket; `S3_ADMIN_PASSWORD` protects its administration interface. Only the S3 API is exposed to a developer's loopback interface, and production has no host binding. See the [SeaweedFS project](https://github.com/seaweedfs/seaweedfs) and its [single-node documentation](https://github.com/seaweedfs/seaweedfs/wiki/Quick-Start-with-weed-mini).
+
+## Guides and handover
+
+- [Installation](docs/installation.md)
+- [Local development](docs/local-development.md)
+- [Environment variable reference](docs/environment-reference.md)
+- [API reference](docs/api-reference.md) and live Swagger at `/api/docs`
+- [Monitoring workflows](docs/monitoring-workflows.md)
+- [Visual comparison algorithm](docs/visual-comparison-algorithm.md)
+- [User manual](docs/user-manual.md)
+- [Administrator manual](docs/administrator-manual.md)
+- [Backup and restore](docs/backup-restore.md)
+- [Known limitations](docs/known-limitations.md) and [future improvements](docs/future-improvements.md)
+- [Final testing and acceptance report](docs/testing/final-acceptance-report.md)
+- [Repeatable acceptance demonstration](docs/testing/final-acceptance-demo.md)
+- [Academic handover](docs/academic-handover/README.md)
 
 ## Architecture and continuation
 
 - [Architecture and isolation plan](docs/architecture.md)
 - [Database model and ER diagram](docs/database-erd.md)
 - [Project progress and verified work](docs/PROJECT_PROGRESS.md)
+- [Security architecture](docs/security-architecture.md)
+- [Threat model](docs/threat-model.md)
+- [OWASP checklist](docs/owasp-checklist.md)
+- [Secrets management](docs/secrets-management.md)
+- [Production security checklist](docs/production-security-checklist.md)
+- [Incident response guide](docs/incident-response.md)
+- [Ubuntu VPS deployment and recovery guide](docs/deployment-vps-ubuntu.md)
 
-Before implementing future phases, read `AGENTS.md` and `docs/PROJECT_PROGRESS.md`. Phases 1–7 provide the foundation, authentication, website configuration, private storage, manual browser capture and visual comparison. Baseline lifecycle, uptime/domain/SSL checks, recurring scheduling, incident processing, notifications, production app containers and Caddy deployment remain future work.
+Before implementing future phases, read `AGENTS.md` and `docs/PROJECT_PROGRESS.md`. Production deployment remains an operator-reviewed activity; no workflow deploys automatically, and no live host is contacted by local validation.

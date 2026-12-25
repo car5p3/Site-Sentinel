@@ -7,11 +7,11 @@
     "build": "next build",
     "start": "next start -p 3000",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "next typegen && tsc --noEmit",
     "test": "jest --runInBand"
   },
   "dependencies": {
-    "@hookform/resolvers": "7.0.22",
+    "@hookform/resolvers": "7.0.27",
     "@next/env": "16.5.3",
     "@radix-ui/react-slot": "1.2.3",
     "@sitesentinel/shared-types": "0.1.0",

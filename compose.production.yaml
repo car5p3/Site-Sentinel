@@ -1,57 +1,453 @@
-# Production hardening overlay. The base file intentionally declares no host
-# ports; only a later Caddy service should be exposed publicly.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "5"
+
 services:
-  browser:
-    # The worker/API may be run as host processes in the current release
-    # layout. Loopback is the only host binding; no remote client can control it.
-    ports:
-      - "127.0.0.1:4080:4080"
-    security_opt:
-      - no-new-privileges:true
-    logging:
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "5"
-
-  egress-proxy:
-    security_opt:
-      - no-new-privileges:true
-    logging:
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "5"
-
   postgres:
-    cpus: 1.5
-    mem_limit: 2g
-    security_opt:
-      - no-new-privileges:true
-    logging:
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "5"
+    restart: unless-stopped
+    cpus: 0.7
+    mem_limit: 1280m
+    pids_limit: 256
+    stop_grace_period: 1m
+    security_opt: [no-new-privileges:true]
+    logging: *default-logging
+    networks: [backend]
 
   redis:
-    cpus: 0.5
+    restart: unless-stopped
+    cpus: 0.25
     mem_limit: 512m
-    security_opt:
-      - no-new-privileges:true
-    logging:
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "5"
+    pids_limit: 128
+    stop_grace_period: 30s
+    security_opt: [no-new-privileges:true]
+    logging: *default-logging
+    networks: [backend]
 
   object-store:
-    cpus: 1.5
-    mem_limit: 2g
+    restart: unless-stopped
+    cpus: 0.35
+    mem_limit: 768m
+    pids_limit: 256
+    stop_grace_period: 1m
+    security_opt: [no-new-privileges:true]
+    logging: *default-logging
+    networks: [backend, storage-proxy]
+
+  migrate:
+    image: sitesentinel-migrate:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: migrate-runtime
+    restart: "no"
+    init: true
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    security_opt: [no-new-privileges:true]
+    logging: *default-logging
+    networks: [backend]
+    cpus: 0.2
+    mem_limit: 384m
+    pids_limit: 64
+
+  storage-init:
+    image: sitesentinel-backup:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: backup-runtime
+    entrypoint: ["node", "/workspace/scripts/production/initialize-storage.mjs"]
+    restart: "no"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      NODE_ENV: production
+      S3_ENDPOINT: ${S3_ENDPOINT:?Set S3_ENDPOINT}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+    depends_on:
+      object-store:
+        condition: service_healthy
+    cpus: 0.1
+    mem_limit: 128m
+    pids_limit: 64
+    stop_grace_period: 20s
+    logging: *default-logging
+    networks: [backend]
+
+  api:
+    image: sitesentinel-api:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api-runtime
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?Set NEXT_PUBLIC_API_URL}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    expose: [4000]
+    environment:
+      NODE_ENV: production
+      API_HOST: 0.0.0.0
+      API_PORT: 4000
+      API_TRUST_PROXY_HOPS: ${API_TRUST_PROXY_HOPS:-1}
+      API_RATE_LIMIT_REQUESTS: ${API_RATE_LIMIT_REQUESTS:-600}
+      API_RATE_LIMIT_WINDOW_MS: ${API_RATE_LIMIT_WINDOW_MS:-60000}
+      MANUAL_CHECK_MAX_PER_WINDOW: ${MANUAL_CHECK_MAX_PER_WINDOW:-5}
+      MANUAL_CHECK_WINDOW_MS: ${MANUAL_CHECK_WINDOW_MS:-60000}
+      MIN_MONITORING_INTERVAL_MINUTES: ${MIN_MONITORING_INTERVAL_MINUTES:-5}
+      WEB_ORIGIN: ${WEB_ORIGIN:?Set WEB_ORIGIN}
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:?Set REDIS_URL}
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET}
+      WORKER_INTERNAL_TOKEN: ${WORKER_INTERNAL_TOKEN:?Set WORKER_INTERNAL_TOKEN}
+      NOTIFICATION_ENCRYPTION_KEY: ${NOTIFICATION_ENCRYPTION_KEY:?Set NOTIFICATION_ENCRYPTION_KEY}
+      S3_ENDPOINT: ${S3_ENDPOINT:?Set S3_ENDPOINT}
+      S3_PRESIGNED_ENDPOINT: ${S3_PRESIGNED_ENDPOINT:?Set S3_PRESIGNED_ENDPOINT}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      STORAGE_MAX_OBJECT_BYTES: ${STORAGE_MAX_OBJECT_BYTES:-20971520}
+      STORAGE_MAX_IMAGE_WIDTH: ${STORAGE_MAX_IMAGE_WIDTH:-4096}
+      STORAGE_MAX_IMAGE_HEIGHT: ${STORAGE_MAX_IMAGE_HEIGHT:-8192}
+      STORAGE_MAX_IMAGE_PIXELS: ${STORAGE_MAX_IMAGE_PIXELS:-6000000}
+      STORAGE_SIGNED_URL_TTL_SECONDS: ${STORAGE_SIGNED_URL_TTL_SECONDS:-60}
+      STORAGE_DEFAULT_WEBSITE_QUOTA_BYTES: ${STORAGE_DEFAULT_WEBSITE_QUOTA_BYTES:-5368709120}
+      SCREENSHOT_RETENTION_DAYS: ${SCREENSHOT_RETENTION_DAYS:-30}
+      DIFFERENCE_IMAGE_RETENTION_DAYS: ${DIFFERENCE_IMAGE_RETENTION_DAYS:-30}
+      TEMPORARY_OBJECT_RETENTION_HOURS: ${TEMPORARY_OBJECT_RETENTION_HOURS:-24}
+      MONITORING_JOB_RETENTION_DAYS: ${MONITORING_JOB_RETENTION_DAYS:-90}
+      STORAGE_CLEANUP_BATCH_SIZE: ${STORAGE_CLEANUP_BATCH_SIZE:-100}
+      BROWSER_SERVICE_URL: http://browser:4080
+      BROWSER_SERVICE_TOKEN: ${BROWSER_SERVICE_TOKEN:?Set BROWSER_SERVICE_TOKEN}
+      SMTP_HOST: ${SMTP_HOST:?Set SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:?Set SMTP_FROM_EMAIL}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-SiteSentinel}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      storage-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+    cpus: 0.4
+    mem_limit: 512m
+    pids_limit: 128
+    stop_grace_period: 30s
+    logging: *default-logging
+    networks: [application, backend, capture-egress, capture-outbound]
+
+  web:
+    image: sitesentinel-web:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: web-runtime
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?Set NEXT_PUBLIC_API_URL}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /workspace/apps/web/.next/cache:rw,noexec,nosuid,size=128m,uid=1000,gid=1000
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    expose: [3000]
+    environment:
+      NODE_ENV: production
+      API_INTERNAL_URL: http://api:4000/api/v1
+    depends_on:
+      api:
+        condition: service_healthy
+    cpus: 0.3
+    mem_limit: 448m
+    pids_limit: 128
+    stop_grace_period: 30s
+    logging: *default-logging
+    networks: [application]
+
+  egress-proxy:
+    image: sitesentinel-egress-proxy:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: apps/browser/Dockerfile
+      target: proxy-runtime
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      NODE_ENV: production
+      BROWSER_PROXY_HOST: 0.0.0.0
+      BROWSER_PROXY_PORT: 3128
+      BROWSER_PROXY_CONTROL_TOKEN: ${BROWSER_PROXY_CONTROL_TOKEN:?Set BROWSER_PROXY_CONTROL_TOKEN}
+      BROWSER_PROXY_MAX_RESPONSE_BYTES: ${BROWSER_PROXY_MAX_RESPONSE_BYTES:-20971520}
+    cpus: 0.1
+    mem_limit: 192m
+    pids_limit: 64
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3128/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    logging: *default-logging
+    networks: [capture-egress, capture-outbound]
+
+  browser:
+    image: sitesentinel-browser:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: apps/browser/Dockerfile
+      target: browser-runtime
+    restart: unless-stopped
+    init: true
+    read_only: true
+    shm_size: 384m
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETUID, SETGID, SETPCAP, SYS_CHROOT]
     security_opt:
       - no-new-privileges:true
-    logging:
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: "5"
+      - seccomp:./apps/browser/seccomp-profile.json
+    expose: [4080]
+    environment:
+      NODE_ENV: production
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
+      XDG_CONFIG_HOME: /tmp/.config
+      BROWSER_HOST: 0.0.0.0
+      BROWSER_PORT: 4080
+      BROWSER_HTTP_PROXY: http://egress-proxy:3128
+      BROWSER_SERVICE_TOKEN: ${BROWSER_SERVICE_TOKEN:?Set BROWSER_SERVICE_TOKEN}
+      BROWSER_PROXY_CONTROL_TOKEN: ${BROWSER_PROXY_CONTROL_TOKEN:?Set BROWSER_PROXY_CONTROL_TOKEN}
+      BROWSER_NAVIGATION_TIMEOUT_MS: ${BROWSER_NAVIGATION_TIMEOUT_MS:-30000}
+      BROWSER_CAPTURE_TIMEOUT_MS: ${BROWSER_CAPTURE_TIMEOUT_MS:-90000}
+      BROWSER_DOM_STABLE_MS: ${BROWSER_DOM_STABLE_MS:-400}
+      BROWSER_DOM_STABILITY_TIMEOUT_MS: ${BROWSER_DOM_STABILITY_TIMEOUT_MS:-5000}
+      BROWSER_SCROLL_TIMEOUT_MS: ${BROWSER_SCROLL_TIMEOUT_MS:-12000}
+      BROWSER_MAX_RESOURCE_REQUESTS: ${BROWSER_MAX_RESOURCE_REQUESTS:-200}
+      BROWSER_MAX_REQUEST_BYTES: ${BROWSER_MAX_REQUEST_BYTES:-65536}
+      STORAGE_MAX_IMAGE_WIDTH: ${STORAGE_MAX_IMAGE_WIDTH:-4096}
+      STORAGE_MAX_IMAGE_HEIGHT: ${STORAGE_MAX_IMAGE_HEIGHT:-8192}
+      STORAGE_MAX_IMAGE_PIXELS: ${STORAGE_MAX_IMAGE_PIXELS:-6000000}
+    depends_on:
+      egress-proxy:
+        condition: service_healthy
+    cpus: 0.9
+    mem_limit: 1280m
+    pids_limit: 256
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 30s
+    logging: *default-logging
+    networks: [capture-egress]
+
+  worker:
+    image: sitesentinel-worker:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker-runtime
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?Set NEXT_PUBLIC_API_URL}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      NODE_ENV: production
+      WORKER_ID: ${WORKER_ID:-sitesentinel-worker}
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+      REDIS_URL: ${REDIS_URL:?Set REDIS_URL}
+      API_INTERNAL_URL: http://api:4000/api/v1
+      WORKER_API_URL: http://api:4000/api/v1
+      WORKER_INTERNAL_TOKEN: ${WORKER_INTERNAL_TOKEN:?Set WORKER_INTERNAL_TOKEN}
+      WEB_ORIGIN: ${WEB_ORIGIN:?Set WEB_ORIGIN}
+      BROWSER_SERVICE_URL: http://browser:4080
+      BROWSER_SERVICE_TOKEN: ${BROWSER_SERVICE_TOKEN:?Set BROWSER_SERVICE_TOKEN}
+      BROWSER_CAPTURE_TIMEOUT_MS: ${BROWSER_CAPTURE_TIMEOUT_MS:-90000}
+      NOTIFICATION_ENCRYPTION_KEY: ${NOTIFICATION_ENCRYPTION_KEY:?Set NOTIFICATION_ENCRYPTION_KEY}
+      NOTIFICATION_DELIVERY_CONCURRENCY: ${NOTIFICATION_DELIVERY_CONCURRENCY:-5}
+      SMTP_HOST: ${SMTP_HOST:?Set SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:?Set SMTP_FROM_EMAIL}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-SiteSentinel}
+      VISUAL_CAPTURE_CONCURRENCY: ${VISUAL_CAPTURE_CONCURRENCY:-1}
+      VISUAL_COMPARISON_CONCURRENCY: ${VISUAL_COMPARISON_CONCURRENCY:-2}
+      UPTIME_CHECK_CONCURRENCY: ${UPTIME_CHECK_CONCURRENCY:-10}
+      DOMAIN_CHECK_CONCURRENCY: ${DOMAIN_CHECK_CONCURRENCY:-2}
+      TLS_CHECK_CONCURRENCY: ${TLS_CHECK_CONCURRENCY:-5}
+      PER_SITE_CONCURRENCY: ${PER_SITE_CONCURRENCY:-1}
+      SITE_CONCURRENCY_WAIT_MS: ${SITE_CONCURRENCY_WAIT_MS:-15000}
+      SITE_CONCURRENCY_LEASE_MS: ${SITE_CONCURRENCY_LEASE_MS:-180000}
+      SCREENSHOT_RETENTION_DAYS: ${SCREENSHOT_RETENTION_DAYS:-30}
+      DIFFERENCE_IMAGE_RETENTION_DAYS: ${DIFFERENCE_IMAGE_RETENTION_DAYS:-30}
+      TEMPORARY_OBJECT_RETENTION_HOURS: ${TEMPORARY_OBJECT_RETENTION_HOURS:-24}
+      MONITORING_JOB_RETENTION_DAYS: ${MONITORING_JOB_RETENTION_DAYS:-90}
+      STORAGE_CLEANUP_BATCH_SIZE: ${STORAGE_CLEANUP_BATCH_SIZE:-100}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+      browser:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    cpus: 0.45
+    mem_limit: 640m
+    pids_limit: 128
+    stop_grace_period: 1m
+    logging: *default-logging
+    networks: [application, backend, capture-egress, capture-outbound]
+
+  caddy:
+    image: sitesentinel-caddy:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: deploy/caddy/Dockerfile
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "${CADDY_BIND_ADDRESS:-0.0.0.0}:${CADDY_HTTP_PORT:-80}:80/tcp"
+      - "${CADDY_BIND_ADDRESS:-0.0.0.0}:${CADDY_HTTPS_PORT:-443}:443/tcp"
+      - "${CADDY_BIND_ADDRESS:-0.0.0.0}:${CADDY_HTTPS_PORT:-443}:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN}
+      STORAGE_DOMAIN: ${STORAGE_DOMAIN:?Set STORAGE_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+    cpus: 0.08
+    mem_limit: 128m
+    pids_limit: 64
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging: *default-logging
+    networks: [edge, application, storage-proxy]
+
+  backup:
+    image: sitesentinel-backup:${RELEASE_TAG:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: backup-runtime
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?Set NEXT_PUBLIC_API_URL}
+    profiles: [tools]
+    restart: "no"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      NODE_ENV: production
+      S3_ENDPOINT: ${S3_ENDPOINT:?Set S3_ENDPOINT}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?Set S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?Set S3_SECRET_ACCESS_KEY}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+      BACKUP_RUN_ID: ${BACKUP_RUN_ID:-manual-backup}
+      BACKUP_UID: ${BACKUP_UID:-1000}
+      BACKUP_GID: ${BACKUP_GID:-1000}
+    volumes:
+      - ${BACKUP_DIR:-/var/backups/sitesentinel}:/backups
+    user: ${BACKUP_UID:-1000}:${BACKUP_GID:-1000}
+    cpus: 0.15
+    mem_limit: 256m
+    pids_limit: 64
+    logging: *default-logging
+    networks: [backend]
+
+networks:
+  backend:
+    driver: bridge
+    internal: true
+  application:
+    driver: bridge
+    internal: true
+  storage-proxy:
+    driver: bridge
+    internal: true
+  capture-egress:
+    driver: bridge
+    internal: true
+  capture-outbound:
+    driver: bridge
+  edge:
+    driver: bridge
+
+volumes:
+  postgres-data:
+    name: sitesentinel-${COMPOSE_ENV:-production}-postgres-data
+  redis-data:
+    name: sitesentinel-${COMPOSE_ENV:-production}-redis-data
+  object-store-data:
+    name: sitesentinel-${COMPOSE_ENV:-production}-object-store-data
+  caddy-data:
+    name: sitesentinel-${COMPOSE_ENV:-production}-caddy-data
+  caddy-config:
+    name: sitesentinel-${COMPOSE_ENV:-production}-caddy-config

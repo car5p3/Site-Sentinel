@@ -43,6 +43,18 @@ export class MonitorConfigurationDto {
   @IsOptional() @Type(() => Number) @IsIn(HTTP_INTERVALS)
   uptimeIntervalMinutes?: number;
 
+  @ApiPropertyOptional({ minimum: 250, maximum: 120000, default: 10000, description: "Timeout in milliseconds for each HTTP uptime check." })
+  @IsOptional() @Type(() => Number) @IsInt() @Min(250) @Max(120000)
+  uptimeTimeoutMs?: number;
+
+  @ApiPropertyOptional({ minimum: 0, maximum: 10, default: 5, description: "Maximum same-scope HTTP redirects to follow." })
+  @IsOptional() @Type(() => Number) @IsInt() @Min(0) @Max(10)
+  maxRedirects?: number;
+
+  @ApiPropertyOptional({ minimum: 1024, maximum: 10485760, default: 1048576, description: "Maximum response bytes retained in memory for keyword evaluation. Bodies are never persisted." })
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1024) @Max(10485760)
+  maxResponseBytes?: number;
+
   @ApiPropertyOptional({ default: false })
   @IsOptional() @IsBoolean()
   keywordEnabled?: boolean;
@@ -79,6 +91,14 @@ export class MonitorConfigurationDto {
   @IsOptional() @IsArray() @ArrayMaxSize(20) @ArrayUnique() @IsString({ each: true }) @MaxLength(200, { each: true })
   expectedKeywords?: string[];
 
+  @ApiPropertyOptional({ default: false, description: "Match expected keywords with exact letter casing." })
+  @IsOptional() @IsBoolean()
+  keywordCaseSensitive?: boolean;
+
+  @ApiPropertyOptional({ enum: ["ALL", "ANY"], default: "ALL", description: "Require every expected keyword or at least one keyword." })
+  @IsOptional() @IsIn(["ALL", "ANY"])
+  keywordMatchMode?: "ALL" | "ANY";
+
   @ApiPropertyOptional({ type: [String], format: "uuid", minItems: 1, maxItems: 8 })
   @IsOptional() @IsArray() @ArrayMinSize(1) @ArrayMaxSize(8) @ArrayUnique() @IsUUID("4", { each: true })
   viewportIds?: string[];
@@ -91,8 +111,8 @@ export class MonitorConfigurationDto {
   @IsOptional() @IsArray() @ArrayMaxSize(10) @ArrayUnique() @IsString({ each: true }) @MinLength(1, { each: true }) @MaxLength(1024, { each: true })
   consentBannerSelectors?: string[];
 
-  @ApiPropertyOptional({ type: [Number], default: [200], maxItems: 10 })
-  @IsOptional() @IsArray() @ArrayMaxSize(10) @ArrayUnique() @Type(() => Number) @IsInt({ each: true }) @Min(100, { each: true }) @Max(599, { each: true })
+  @ApiPropertyOptional({ type: [Number], default: [200], minItems: 1, maxItems: 10 })
+  @IsOptional() @IsArray() @ArrayMinSize(1) @ArrayMaxSize(10) @ArrayUnique() @Type(() => Number) @IsInt({ each: true }) @Min(100, { each: true }) @Max(599, { each: true })
   expectedStatusCodes?: number[];
 
   @ApiPropertyOptional({ default: true })
@@ -177,6 +197,10 @@ export class CreateWebsiteDto {
   @IsOptional() @IsBoolean()
   notifyDomainExpiry?: boolean;
 
+  @ApiPropertyOptional({ type: [Number], default: [60, 30, 14, 7, 1], minItems: 1, maxItems: 12 })
+  @IsOptional() @IsArray() @ArrayMinSize(1) @ArrayMaxSize(12) @ArrayUnique() @Type(() => Number) @IsInt({ each: true }) @Min(1, { each: true }) @Max(365, { each: true })
+  domainReminderDays?: number[];
+
   @ApiPropertyOptional({ default: true })
   @IsOptional() @IsBoolean()
   notifyCertificateExpiry?: boolean;
@@ -259,6 +283,10 @@ export class UpdateWebsiteMonitoringDto {
   @ApiPropertyOptional({ default: true })
   @IsOptional() @IsBoolean()
   notifyCertificateExpiry?: boolean;
+
+  @ApiPropertyOptional({ type: [Number], default: [60, 30, 14, 7, 1], minItems: 1, maxItems: 12, description: "Days before expiry that create deduplicated notification events. Each value must be between 1 and 365." })
+  @IsOptional() @IsArray() @ArrayMinSize(1) @ArrayMaxSize(12) @ArrayUnique() @Type(() => Number) @IsInt({ each: true }) @Min(1, { each: true }) @Max(365, { each: true })
+  domainReminderDays?: number[];
 }
 
 export class UpdateWebsitePageDto {

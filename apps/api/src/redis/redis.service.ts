@@ -54,9 +54,54 @@ export class RedisService implements OnModuleDestroy {
     return { allowed: result[0] === 1, retryAfterMilliseconds: Math.max(0, result[1]) };
   }
 
+  async consumeCounter(input: {
+    key: string;
+    windowMilliseconds: number;
+    limit: number;
+  }): Promise<{ allowed: boolean; retryAfterMilliseconds: number }> {
+    await this.ensureConnected();
+    const result = (await this.client.eval(
+      `local count = redis.call('INCR', KEYS[1])
+       if count == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+       local ttl = redis.call('PTTL', KEYS[1])
+       if count > tonumber(ARGV[2]) then return {0, ttl} end
+       return {1, 0}`,
+      1,
+      input.key,
+      String(input.windowMilliseconds),
+      String(input.limit),
+    )) as [number, number];
+    return { allowed: result[0] === 1, retryAfterMilliseconds: Math.max(0, result[1]) };
+  }
+
   async delete(key: string): Promise<void> {
     await this.ensureConnected();
     await this.client.del(key);
+  }
+
+  async workerHeartbeats(): Promise<Array<{ workerId: string; heartbeatAt: string; queues: string[] }>> {
+    await this.ensureConnected();
+    const keys: string[] = [];
+    let cursor = "0";
+    do {
+      const [next, found] = await this.client.scan(cursor, "MATCH", "sitesentinel:worker:heartbeat:*", "COUNT", 100);
+      cursor = next;
+      keys.push(...found);
+    } while (cursor !== "0");
+    if (!keys.length) return [];
+    const values = await this.client.mget(...keys);
+    const workers: Array<{ workerId: string; heartbeatAt: string; queues: string[] }> = [];
+    for (const value of values) {
+      if (!value) continue;
+      try {
+        const parsed = JSON.parse(value) as { workerId?: unknown; heartbeatAt?: unknown; queues?: unknown };
+        if (typeof parsed.workerId !== "string" || typeof parsed.heartbeatAt !== "string" || !Array.isArray(parsed.queues) || !parsed.queues.every((queue) => typeof queue === "string")) continue;
+        const heartbeatTime = Date.parse(parsed.heartbeatAt);
+        if (!Number.isFinite(heartbeatTime) || Date.now() - heartbeatTime > 35_000 || heartbeatTime > Date.now() + 5_000) continue;
+        workers.push({ workerId: parsed.workerId, heartbeatAt: parsed.heartbeatAt, queues: parsed.queues });
+      } catch { /* Ignore malformed or expired worker state. */ }
+    }
+    return workers.sort((left, right) => left.workerId.localeCompare(right.workerId));
   }
 
   async onModuleDestroy(): Promise<void> {

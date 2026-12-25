@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { CircleAlert, Clock3, LoaderCircle, Play, RefreshCw } from "lucide-react";
@@ -37,7 +38,7 @@ export function VisualCapturePanel({ websiteId, page }: { websiteId: string; pag
   }, [refreshHistory]);
 
   const latestJob = jobs[0];
-  const busyOnServer = latestJob?.status === "QUEUED" || latestJob?.status === "ACTIVE";
+  const busyOnServer = latestJob?.status === "PENDING" || latestJob?.status === "RUNNING" || latestJob?.status === "RETRYING" || latestJob?.status === "QUEUED" || latestJob?.status === "ACTIVE";
   const latestScreenshot = useMemo(() => jobs.flatMap((job) => job.screenshots).find((screenshot) => !screenshot.storageDeletedAt) ?? null, [jobs]);
 
   useEffect(() => {
@@ -100,7 +101,7 @@ export function VisualCapturePanel({ websiteId, page }: { websiteId: string; pag
         </fieldset> : <p className="text-[10px] text-muted">Configure one or more viewports before capturing this page.</p>}
         <Button size="sm" onClick={() => void runCapture()} disabled={!viewports.length || !selectedViewportIds.length || running || busyOnServer || !page.enabled}>
           {running || busyOnServer ? <LoaderCircle size={13} className="animate-spin" /> : latestJob?.status === "FAILED" ? <RefreshCw size={13} /> : <Play size={13} />}
-          {running || busyOnServer ? (latestJob?.status === "ACTIVE" ? "Capturing…" : "Queued…") : latestJob?.status === "FAILED" ? "Retry capture" : "Run Visual Check"}
+          {running || busyOnServer ? (latestJob?.status === "RUNNING" || latestJob?.status === "ACTIVE" ? "Capturing…" : latestJob?.status === "RETRYING" ? "Retrying…" : "Queued…") : latestJob?.status === "FAILED" ? "Retry capture" : "Run Visual Check"}
         </Button>
       </div>
       {previewUrl && latestScreenshot && <div className="w-full max-w-md overflow-hidden rounded-lg border border-line bg-white xl:w-72">
@@ -153,7 +154,7 @@ function ComparisonCard({ comparison, websiteId, onSessionExpired }: { compariso
       <span>{new Date(comparison.completedAt).toLocaleString()}</span>
     </div>
     <p className="mt-1 text-ink">
-      {comparison.result === "NO_BASELINE" ? "No approved baseline matches this capture configuration." :
+      {comparison.result === "NO_BASELINE" ? "No active baseline matches this capture configuration. This screenshot is waiting for review." :
         comparison.result === "UNCHANGED" ? "No changed pixels were detected." :
           comparison.result === "SIZE_MISMATCH" ? comparison.errorSummary ?? "Screenshot dimensions differ from the approved baseline." :
             comparison.result === "COMPARISON_FAILED" ? comparison.errorSummary ?? "This screenshot could not be compared." :
@@ -169,12 +170,13 @@ function ComparisonCard({ comparison, websiteId, onSessionExpired }: { compariso
       <Image src={artifactUrl} alt={`${artifactName} for visual comparison`} width={640} height={480} unoptimized className="max-h-48 w-full object-contain" />
       <p className="border-t border-line px-2 py-1 text-[9px]">Private {artifactName} image · temporary access link</p>
     </div>}
+    <Button asChild size="sm" variant="ghost" className="mt-2 h-7 px-2 text-[10px]"><Link href={`/comparisons/${comparison.id}`}>Open interactive comparison</Link></Button>
     {error && <p role="alert" className="mt-1 text-red-700">{error}</p>}
   </article>;
 }
 
 function StatusBadge({ status, loading }: { status?: VisualCaptureHistoryItem["status"]; loading: boolean }) {
   const label = loading ? "Loading" : status ?? "No captures";
-  const style = status === "COMPLETED" ? "bg-emerald-50 text-emerald-700" : status === "FAILED" ? "bg-red-50 text-red-700" : status === "QUEUED" || status === "ACTIVE" ? "bg-amber-50 text-amber-700" : "bg-slate-100 text-slate-500";
+  const style = status === "COMPLETED" ? "bg-emerald-50 text-emerald-700" : status === "FAILED" || status === "CANCELLED" ? "bg-red-50 text-red-700" : status === "PENDING" || status === "RUNNING" || status === "RETRYING" || status === "QUEUED" || status === "ACTIVE" ? "bg-amber-50 text-amber-700" : "bg-slate-100 text-slate-500";
   return <span className={`rounded-full px-2 py-0.5 text-[9px] font-medium ${style}`} aria-live="polite">{label}</span>;
 }

@@ -20,6 +20,7 @@
     "@nestjs/swagger": "11.4.8",
     "@sitesentinel/database": "0.1.0",
     "@sitesentinel/monitoring": "0.1.0",
+    "@sitesentinel/shared-types": "0.1.0",
     "@sitesentinel/storage": "0.1.0",
     "argon2": "0.45.3",
     "bullmq": "6.9.0",

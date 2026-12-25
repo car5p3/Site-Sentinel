@@ -10,10 +10,11 @@ coverage/
 .env.*
 !.env.example
 !.env.*.example
+.release
 *.log
 playwright-report/
 test-results/
-storage/
+/storage/
 packages/database/src/generated/prisma/
 .DS_Store
 Thumbs.db

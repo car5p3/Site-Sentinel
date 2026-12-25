@@ -12,6 +12,7 @@ import { PRIVATE_OBJECT_STORAGE } from "../../src/storage/storage.constants";
 import { ScreenshotStorageService } from "../../src/storage/storage.service";
 import { StorageRetentionService } from "../../src/storage/storage-retention.service";
 import { generatedPng } from "../../../../packages/storage/test/png-fixture";
+import { DomainQueueService } from "../../src/domain-expiration/domain-queue.service";
 
 const trustedOrigin = "http://localhost:3000";
 const validPassword = "Correct!Horse42";
@@ -29,6 +30,7 @@ describe("private screenshot storage and file management (integration)", () => {
   beforeAll(async () => {
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(MailService).useValue(mailMock)
+      .overrideProvider(DomainQueueService).useValue({ enqueue: jest.fn<Promise<void>, [string]>() })
       .overrideProvider(OutboundUrlSecurityService).useValue({
         validate: async (input: string) => {
           const url = new URL(input);
@@ -151,7 +153,7 @@ describe("private screenshot storage and file management (integration)", () => {
         screenshotId: baseline.id,
         captureConfigHash: "a".repeat(64),
         version: 1,
-        status: BaselineStatus.APPROVED,
+        status: BaselineStatus.ACTIVE,
         approvedById: owner.id,
         approvedAt: new Date("2025-01-01T00:00:00.000Z"),
       },

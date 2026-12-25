@@ -1,11 +1,11 @@
 import { Test, type TestingModule } from "@nestjs/testing";
 import { raw } from "express";
-import { VISUAL_CAPTURE_QUEUE } from "@sitesentinel/shared-types";
+import { CERTIFICATE_MONITORING_QUEUE, UPTIME_CHECK_QUEUE, VISUAL_CAPTURE_QUEUE } from "@sitesentinel/shared-types";
 import { signInternalRequest } from "@sitesentinel/monitoring";
 import { PRIVATE_OBJECT_STORAGE } from "../../src/storage/storage.constants";
 import { PrivateS3ObjectStorage } from "@sitesentinel/storage";
 import { generatedPng } from "../../../../packages/storage/test/png-fixture";
-import { PrismaService, WebsiteStatus } from "@sitesentinel/database";
+import { CheckStatus, IncidentStatus, IncidentType, PrismaService, WebsiteStatus } from "@sitesentinel/database";
 import { assertUrlWithinAuthorizedScope, parsePublicHttpUrl } from "@sitesentinel/monitoring";
 import { ValidationPipe, type INestApplication } from "@nestjs/common";
 import request, { type Response } from "supertest";
@@ -13,10 +13,18 @@ import { AppModule } from "../../src/app.module";
 import { OutboundUrlSecurityService } from "../../src/security/outbound-url-security.service";
 import { MailService } from "../../src/mail/mail.service";
 import { VisualCaptureQueueService } from "../../src/visual-captures/visual-capture-queue.service";
+import { UptimeQueueService } from "../../src/uptime/uptime-queue.service";
+import { DomainQueueService } from "../../src/domain-expiration/domain-queue.service";
+import { CertificateQueueService } from "../../src/certificates/certificate-queue.service";
+import { ScreenshotStorageService } from "../../src/storage/storage.service";
+import type { AuthenticatedUser } from "../../src/auth/auth.types";
 
 const trustedOrigin = "http://localhost:3000";
 const validPassword = "Correct!Horse42";
 const mailMock = { sendPasswordReset: jest.fn<Promise<void>, [string, string, string]>(), logResetDeliveryFailure: jest.fn() };
+const uptimeQueueMock = { enqueue: jest.fn<Promise<void>, [string]>() };
+const domainQueueMock = { enqueue: jest.fn<Promise<void>, [string]>() };
+const certificateQueueMock = { enqueue: jest.fn<Promise<void>, [string]>() };
 
 describe("website management and configuration (integration)", () => {
   let app: INestApplication;
@@ -27,10 +35,14 @@ describe("website management and configuration (integration)", () => {
   const objectKeys: string[] = [];
   let visualQueue: VisualCaptureQueueService;
   let storage: PrivateS3ObjectStorage;
+  let screenshotStorage: ScreenshotStorageService;
 
   beforeAll(async () => {
     moduleRef = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(MailService).useValue(mailMock)
+      .overrideProvider(UptimeQueueService).useValue(uptimeQueueMock)
+      .overrideProvider(DomainQueueService).useValue(domainQueueMock)
+      .overrideProvider(CertificateQueueService).useValue(certificateQueueMock)
       .overrideProvider(OutboundUrlSecurityService).useValue({
         validate: async (input: string) => {
           const url = parsePublicHttpUrl(input);
@@ -54,6 +66,7 @@ describe("website management and configuration (integration)", () => {
     prisma = moduleRef.get(PrismaService);
     visualQueue = moduleRef.get(VisualCaptureQueueService);
     storage = moduleRef.get(PRIVATE_OBJECT_STORAGE);
+    screenshotStorage = moduleRef.get(ScreenshotStorageService);
     await app.init();
     await Promise.all([
       prisma.viewport.upsert({ where: { key: "desktop-default" }, update: { isBuiltIn: true }, create: { key: "desktop-default", name: "Desktop", width: 1440, height: 900, isBuiltIn: true } }),
@@ -146,7 +159,7 @@ describe("website management and configuration (integration)", () => {
       visualEnabled: false,
       visualIntervalMinutes: 180,
       uptimeEnabled: true,
-      uptimeIntervalMinutes: 1,
+      uptimeIntervalMinutes: 5,
       keywordEnabled: true,
       keywordIntervalMinutes: 10,
       fullPage: true,
@@ -162,7 +175,7 @@ describe("website management and configuration (integration)", () => {
     expect(reconfigured.body.configuration).toMatchObject({
       visualEnabled: false,
       visualIntervalMinutes: 180,
-      uptimeIntervalMinutes: 1,
+      uptimeIntervalMinutes: 5,
       keywordEnabled: true,
       visualAlertPercent: 1.25,
       requiredKeywords: ["Limited offer"],
@@ -200,6 +213,27 @@ describe("website management and configuration (integration)", () => {
     expect(await prisma.website.findUnique({ where: { id: websiteId } })).toBeNull();
   });
 
+  it("enforces administrator-configured website, page and active-schedule limits", async () => {
+    const signup = await register();
+    const cookie = cookieFrom(signup);
+    const userId = signup.body.user.id as string;
+    await prisma.user.update({ where: { id: userId }, data: { maxWebsites: 1, maxPagesPerWebsite: 1, maxActiveSchedules: 1 } });
+    const first = await post("/websites", { name: "Limit one", rootUrl: "https://limit-one.integration.example.com/", authorizationAcknowledged: true }, cookie);
+    expect(first.status).toBe(201);
+    expect((await post("/websites", { name: "Limit two", rootUrl: "https://limit-two.integration.example.com/", authorizationAcknowledged: true }, cookie)).status).toBe(409);
+
+    await prisma.user.update({ where: { id: userId }, data: { maxWebsites: 5 } });
+    const tooManyPages = await post("/websites", { name: "Page limit", rootUrl: "https://page-limit.integration.example.com/", authorizationAcknowledged: true, pages: [
+      { name: "Home", url: "https://page-limit.integration.example.com/" },
+      { name: "About", url: "https://page-limit.integration.example.com/about" },
+    ] }, cookie);
+    expect(tooManyPages.status).toBe(409);
+
+    await prisma.user.update({ where: { id: userId }, data: { maxPagesPerWebsite: 10 } });
+    const tooManySchedules = await post("/websites", { name: "Schedule limit", rootUrl: "https://schedule-limit.integration.example.com/", authorizationAcknowledged: true, domainMonitoringEnabled: true, certificateMonitoringEnabled: true }, cookie);
+    expect(tooManySchedules.status).toBe(409);
+  });
+
   it("queues an authorized manual visual check, stores capture configuration and scopes history", async () => {
     const cookie = cookieFrom(await register());
     const viewports = (await get("/viewports", cookie)).body.viewports as Array<{ id: string; key: string }>;
@@ -225,14 +259,17 @@ describe("website management and configuration (integration)", () => {
     expect(queued.status).toBe(202);
     const jobId = queued.body.jobId as string;
     queuedJobIds.push(jobId);
-    expect(queued.body).toMatchObject({ status: "QUEUED", maxAttempts: 3 });
+    expect(queued.body).toMatchObject({ status: "PENDING", maxAttempts: 3 });
     const persisted = await prisma.monitoringJob.findUniqueOrThrow({ where: { id: jobId } });
-    expect(persisted).toMatchObject({ queueName: VISUAL_CAPTURE_QUEUE, requestedById: expect.any(String), status: "QUEUED", attemptCount: 0 });
+    expect(persisted).toMatchObject({ queueName: VISUAL_CAPTURE_QUEUE, requestedById: expect.any(String), status: "PENDING", attemptCount: 0 });
     expect(persisted.captureConfig).toMatchObject({ timezoneId: "Asia/Karachi", fullPage: false, pixelThreshold: 0.1, alertThresholdPercent: 0.5, dynamicMaskSelectors: [".live-timer"], consentBannerSelectors: ["#consent"] });
     expect(await (await get(`/websites/${websiteId}/pages/${pageId}/visual-checks`, cookie)).body.jobs).toHaveLength(1);
     expect((await post(`/websites/${websiteId}/pages/${pageId}/visual-checks`, {}, cookie)).status).toBe(409);
     const otherUser = cookieFrom(await register());
     expect((await get(`/websites/${websiteId}/pages/${pageId}/visual-checks`, otherUser)).status).toBe(404);
+    expect((await get(`/websites/${websiteId}`, otherUser)).status).toBe(404);
+    expect((await request(app.getHttpServer()).post(`/api/v1/monitoring-jobs/${jobId}/retry`).set("Origin", trustedOrigin).set("Cookie", otherUser)).status).toBe(404);
+    expect((await get(`/monitoring-jobs?websiteId=${websiteId}`, otherUser)).body.total).toBe(0);
 
     await prisma.monitoringJob.update({ where: { id: jobId }, data: { status: "ACTIVE" } });
     const png = generatedPng(100, 50);
@@ -268,7 +305,7 @@ describe("website management and configuration (integration)", () => {
       screenshotId: screenshot.id,
       captureConfigHash: captureConfig.captureConfigHash,
       version: 1,
-      status: "APPROVED",
+      status: "ACTIVE",
       approvedAt: new Date(),
     } });
     const imagePath = `/api/v1/internal/worker/visual-captures/${jobId}/screenshots/${desktop.id}/baseline/${screenshot.id}/input`;
@@ -336,6 +373,52 @@ describe("website management and configuration (integration)", () => {
       alertThresholdPercent: 0.5,
       boundingBoxes: [{ x: 8, y: 8, width: 16, height: 16 }],
     });
+    const persistedComparisonId = (await prisma.visualComparison.findFirstOrThrow({ where: { websiteId }, select: { id: true } })).id;
+    expect((await get(`/baselines/${baseline.id}/history`, otherUser)).status).toBe(404);
+    expect((await get(`/visual-comparisons/${persistedComparisonId}`, otherUser)).status).toBe(404);
+    expect((await get("/visual-comparisons", otherUser)).body.total).toBe(0);
+  });
+
+  it("approves, replaces, restores and rejects baselines through owned API routes", async () => {
+    const signup = await register();
+    const cookie = cookieFrom(signup);
+    const owner = signup.body.user as AuthenticatedUser;
+    const viewportId = (await prisma.viewport.findUniqueOrThrow({ where: { key: "desktop-default" }, select: { id: true } })).id;
+    const created = await post("/websites", { name: "Baseline API fixture", rootUrl: "https://baseline.integration.example.com/app", authorizationAcknowledged: true, pages: [{ name: "Home", url: "https://baseline.integration.example.com/app", configuration: { visualEnabled: true, viewportIds: [viewportId] } }] }, cookie);
+    expect(created.status).toBe(201);
+    const websiteId = created.body.website.id as string;
+    const pageId = created.body.website.pages[0].id as string;
+    const config = await prisma.monitorConfig.findUniqueOrThrow({ where: { websitePageId: pageId }, select: { captureConfigHash: true } });
+    const firstImage = await screenshotStorage.storeScreenshot(owner, { websiteId, pageId, viewportId, purpose: "ORDINARY", bytes: generatedPng(12, 8) });
+    const secondImage = await screenshotStorage.storeScreenshot(owner, { websiteId, pageId, viewportId, purpose: "ORDINARY", bytes: generatedPng(13, 8) });
+    const rejectedImage = await screenshotStorage.storeScreenshot(owner, { websiteId, pageId, viewportId, purpose: "ORDINARY", bytes: generatedPng(14, 8) });
+    const [firstRow, secondRow, rejectedRow] = await Promise.all([
+      prisma.screenshot.findUniqueOrThrow({ where: { id: firstImage.id }, select: { storageKey: true } }),
+      prisma.screenshot.findUniqueOrThrow({ where: { id: secondImage.id }, select: { storageKey: true } }),
+      prisma.screenshot.findUniqueOrThrow({ where: { id: rejectedImage.id }, select: { storageKey: true } }),
+    ]);
+    objectKeys.push(firstRow.storageKey, secondRow.storageKey, rejectedRow.storageKey);
+    const first = await prisma.baseline.create({ data: { websitePageId: pageId, viewportId, screenshotId: firstImage.id, captureConfigHash: config.captureConfigHash, captureConfig: { captureConfigHash: config.captureConfigHash }, version: 1, status: "PENDING" } });
+    const outsider = cookieFrom(await register());
+
+    await request(app.getHttpServer()).post(`/api/v1/baselines/${first.id}/approve`).set("Origin", trustedOrigin).set("Cookie", cookie).send({ note: "First approved capture" }).expect(201);
+    expect((await prisma.baseline.findUniqueOrThrow({ where: { id: first.id } })).status).toBe("ACTIVE");
+    await request(app.getHttpServer()).post(`/api/v1/baselines/${first.id}/approve`).set("Origin", trustedOrigin).set("Cookie", cookie).send({}).expect(409);
+    expect((await request(app.getHttpServer()).post(`/api/v1/baselines/${first.id}/restore`).set("Origin", trustedOrigin).set("Cookie", outsider).send({})).status).toBe(404);
+
+    const second = await prisma.baseline.create({ data: { websitePageId: pageId, viewportId, screenshotId: secondImage.id, previousBaselineId: first.id, captureConfigHash: config.captureConfigHash, captureConfig: { captureConfigHash: config.captureConfigHash }, version: 2, status: "PENDING" } });
+    await request(app.getHttpServer()).post(`/api/v1/baselines/${second.id}/approve`).set("Origin", trustedOrigin).set("Cookie", cookie).send({ note: "Replacement approved" }).expect(201);
+    expect((await prisma.baseline.findUniqueOrThrow({ where: { id: first.id } })).status).toBe("ARCHIVED");
+
+    await request(app.getHttpServer()).post(`/api/v1/baselines/${first.id}/restore`).set("Origin", trustedOrigin).set("Cookie", cookie).send({ note: "Rollback rehearsal" }).expect(201);
+    const history = await request(app.getHttpServer()).get(`/api/v1/baselines/${first.id}/history`).set("Origin", trustedOrigin).set("Cookie", cookie).expect(200);
+    expect(history.body.baselines.map((baseline: { version: number; status: string; screenshotId: string }) => [baseline.version, baseline.status, baseline.screenshotId])).toEqual([
+      [3, "ACTIVE", firstImage.id], [2, "ARCHIVED", secondImage.id], [1, "ARCHIVED", firstImage.id],
+    ]);
+
+    const rejected = await prisma.baseline.create({ data: { websitePageId: pageId, viewportId, screenshotId: rejectedImage.id, captureConfigHash: config.captureConfigHash, captureConfig: { captureConfigHash: config.captureConfigHash }, version: 4, status: "PENDING" } });
+    await request(app.getHttpServer()).post(`/api/v1/baselines/${rejected.id}/reject`).set("Origin", trustedOrigin).set("Cookie", cookie).send({ note: "Rejected in API regression" }).expect(201);
+    expect(await prisma.baseline.findUniqueOrThrow({ where: { id: rejected.id }, select: { status: true, rejectionReason: true } })).toMatchObject({ status: "REJECTED", rejectionReason: "Rejected in API regression" });
   });
 
   it("prevents cross-user website access and enforces write roles", async () => {
@@ -361,6 +444,97 @@ describe("website management and configuration (integration)", () => {
     expect((await patch(`/websites/${id}`, { name: "Viewer edit" }, viewerCookie)).status).toBe(403);
   });
 
+  it("serves workspace uptime history and queues one authorized HTTP check with its page configuration", async () => {
+    const cookie = cookieFrom(await register());
+    const created = await post("/websites", {
+      name: "Uptime fixture",
+      rootUrl: "https://uptime.integration.example.com/app",
+      authorizationAcknowledged: true,
+      authorizationReference: "Written uptime test authorization",
+      pages: [{
+        name: "Status page",
+        url: "https://uptime.integration.example.com/app/status",
+        configuration: {
+          uptimeEnabled: true,
+          uptimeTimeoutMs: 2500,
+          maxRedirects: 2,
+          maxResponseBytes: 65536,
+          expectedStatusCodes: [200, 204],
+          keywordEnabled: true,
+          expectedKeywords: ["service ready", "all systems normal"],
+          keywordCaseSensitive: true,
+          keywordMatchMode: "ANY",
+        },
+      }],
+    }, cookie);
+    expect(created.status).toBe(201);
+    const websiteId = created.body.website.id as string;
+    const pageId = created.body.website.pages[0].id as string;
+    const workspaceId = (await prisma.website.findUniqueOrThrow({ where: { id: websiteId }, select: { workspaceId: true } })).workspaceId;
+
+    expect((await post(`/websites/${websiteId}/pages/${pageId}/uptime-checks`, {}, undefined)).status).toBe(401);
+    const history = await get("/uptime?search=Status&page=1&pageSize=10", cookie);
+    expect(history.status).toBe(200);
+    expect(history.body.pages).toHaveLength(1);
+    expect(history.body.pages[0]).toMatchObject({ website: { id: websiteId }, page: { id: pageId, name: "Status page" }, currentStatus: "UNKNOWN", latestCheck: null, uptimeEnabled: true, keywordEnabled: true });
+
+    const pageStats = await get(`/websites/${websiteId}/pages/${pageId}/uptime`, cookie);
+    expect(pageStats.status).toBe(200);
+    expect(pageStats.body).toMatchObject({ currentStatus: "UNKNOWN", uptime24h: { totalChecks: 0, successfulChecks: 0 }, configuration: { uptimeTimeoutMs: 2500, maxRedirects: 2, maxResponseBytes: 65536, expectedStatusCodes: [200, 204], keywordCaseSensitive: true, keywordMatchMode: "ANY", requiredKeywords: ["service ready", "all systems normal"] } });
+
+    const queued = await post(`/websites/${websiteId}/pages/${pageId}/uptime-checks`, {}, cookie);
+    expect(queued.status).toBe(202);
+    const jobId = queued.body.jobId as string;
+    const job = await prisma.monitoringJob.findUniqueOrThrow({ where: { id: jobId } });
+    expect(job).toMatchObject({ queueName: UPTIME_CHECK_QUEUE, type: "UPTIME", status: "PENDING", requestedById: expect.any(String) });
+    expect(job.captureConfig).toMatchObject({ pageUrl: "https://uptime.integration.example.com/app/status", expectedStatusCodes: [200, 204], expectedKeywords: ["service ready", "all systems normal"], keywordCaseSensitive: true, keywordMatchMode: "ANY", timeoutMs: 2500, maxRedirects: 2, maxResponseBytes: 65536 });
+    expect(uptimeQueueMock.enqueue).toHaveBeenCalledWith(jobId);
+    expect((await post(`/websites/${websiteId}/pages/${pageId}/uptime-checks`, {}, cookie)).status).toBe(409);
+    expect(uptimeQueueMock.enqueue).toHaveBeenCalledTimes(1);
+
+    const viewerSignup = await register();
+    const viewerCookie = cookieFrom(viewerSignup);
+    await prisma.workspaceMembership.create({ data: { workspaceId, userId: viewerSignup.body.user.id, role: "VIEWER" } });
+    expect((await post(`/websites/${websiteId}/pages/${pageId}/uptime-checks`, {}, viewerCookie)).status).toBe(403);
+    const strangerCookie = cookieFrom(await register());
+    expect((await get(`/websites/${websiteId}/pages/${pageId}/uptime`, strangerCookie)).status).toBe(404);
+
+    await prisma.monitoringJob.update({ where: { id: jobId }, data: { status: "COMPLETED", finishedAt: new Date() } });
+    await prisma.uptimeCheck.create({ data: { websiteId, websitePageId: pageId, monitoringJobId: jobId, status: "SUCCESS", httpStatusCode: 204, responseTimeMs: 80 } });
+    const statsNow = new Date();
+    const hoursAgo = (hours: number) => new Date(statsNow.getTime() - hours * 60 * 60 * 1000);
+    await prisma.uptimeCheck.create({ data: { websiteId, websitePageId: pageId, status: CheckStatus.FAILURE, httpStatusCode: 500, responseTimeMs: 400, errorCode: "HTTP_STATUS_500", checkedAt: hoursAgo(1.5) } });
+    await prisma.uptimeCheck.create({ data: { websiteId, websitePageId: pageId, status: CheckStatus.MAINTENANCE, errorCode: "MAINTENANCE_WINDOW", checkedAt: hoursAgo(0.75) } });
+    await prisma.maintenanceWindow.create({ data: { workspaceId, websiteId, name: "Excluded downtime", startsAt: hoursAgo(1), endsAt: hoursAgo(0.5), timezone: "UTC" } });
+    await prisma.incident.create({ data: {
+      workspaceId,
+      websiteId,
+      websitePageId: pageId,
+      type: IncidentType.WEBSITE_DOWN,
+      dedupeKey: `integration-uptime:${websiteId}:${pageId}`,
+      status: IncidentStatus.RESOLVED,
+      title: "Integration outage",
+      details: "HTTP failures",
+      detectedAt: hoursAgo(2),
+      lastSeenAt: hoursAgo(0.6),
+      resolvedAt: hoursAgo(0.5),
+      failureCount: 3,
+    } });
+    const recorded = await get(`/websites/${websiteId}/pages/${pageId}/uptime`, cookie);
+    expect(recorded.body.latestCheck).toMatchObject({ monitoringJobId: jobId, status: "SUCCESS", httpStatusCode: 204, responseTimeMs: 80 });
+    expect(recorded.body).toMatchObject({
+      currentStatus: "UP",
+      uptime24h: { uptimePercent: 50, successfulChecks: 1, totalChecks: 2, downtimeMs: 3600000 },
+      averageResponseTimeMs: 240,
+      minimumResponseTimeMs: 80,
+      maximumResponseTimeMs: 400,
+      p95ResponseTimeMs: 384,
+      lastFailedCheckAt: expect.any(String),
+      lastSuccessfulCheckAt: expect.any(String),
+      outages: [expect.objectContaining({ failureCount: 3, status: "RESOLVED" })],
+    });
+  });
+
   it("rejects invalid authorization, unsafe URLs, out-of-scope pages and unsupported intervals", async () => {
     const cookie = cookieFrom(await register());
     expect((await post("/websites", { name: "No consent", rootUrl: "https://valid.integration.example.com", authorizationAcknowledged: false }, cookie)).status).toBe(400);
@@ -378,6 +552,105 @@ describe("website management and configuration (integration)", () => {
       pages: [{ name: "Home", url: "https://interval.integration.example.com", configuration: { visualIntervalMinutes: 20 } }],
     }, cookie);
     expect(created.status).toBe(400);
+    const emptySuccessCodes = await post("/websites", {
+      name: "Empty status codes",
+      rootUrl: "https://empty-status.integration.example.com",
+      authorizationAcknowledged: true,
+      pages: [{ name: "Home", url: "https://empty-status.integration.example.com", configuration: { expectedStatusCodes: [] } }],
+    }, cookie);
+    expect(emptySuccessCodes.status).toBe(400);
+  });
+
+  it("scopes domain expiration, stores manual verification and queues an authorized registry refresh", async () => {
+    const cookie = cookieFrom(await register());
+    expect((await get("/domain-expiration")).status).toBe(401);
+    const created = await post("/websites", {
+      name: "Domain expiry fixture",
+      rootUrl: "https://expiry.integration.example.com/",
+      authorizationAcknowledged: true,
+      domainMonitoringEnabled: true,
+    }, cookie);
+    expect(created.status).toBe(201);
+    const websiteId = created.body.website.id as string;
+
+    const listed = await get("/domain-expiration?search=expiry", cookie);
+    expect(listed.status).toBe(200);
+    expect(listed.body.domains[0]).toMatchObject({ domain: "example.com", source: "UNKNOWN", status: "UNKNOWN", reminderDays: [60, 30, 14, 7, 1] });
+
+    const manual = await put(`/websites/${websiteId}/domain-expiration`, { expiresAt: "2030-05-10", note: "Verified in registrar account" }, cookie);
+    expect(manual.status).toBe(200);
+    expect(manual.body).toMatchObject({ domain: "example.com", expiresAt: "2030-05-10T23:59:59.999Z" });
+    const reminderCount = await prisma.domainReminderEvent.count({ where: { websiteId, cancelledAt: null } });
+    expect(reminderCount).toBeGreaterThan(0);
+    expect((await put(`/websites/${websiteId}/domain-expiration`, { expiresAt: "2030-05-10", note: "Confirmed again" }, cookie)).status).toBe(200);
+    expect(await prisma.domainReminderEvent.count({ where: { websiteId, cancelledAt: null } })).toBe(reminderCount);
+    expect((await put(`/websites/${websiteId}/domain-expiration`, { expiresAt: "2031-05-10", note: "Renewal confirmed" }, cookie)).status).toBe(200);
+    expect(await prisma.domainReminderEvent.count({ where: { websiteId, cancelledAt: { not: null } } })).toBe(reminderCount);
+    expect(await prisma.domainReminderEvent.count({ where: { websiteId, expiresAt: new Date("2031-05-10T23:59:59.999Z"), cancelledAt: null } })).toBe(reminderCount);
+    const history = await get(`/websites/${websiteId}/domain-checks`, cookie);
+    expect(history.body.history[0]).toMatchObject({ source: "MANUAL", verificationNote: "Renewal confirmed", verifiedBy: expect.objectContaining({ displayName: "Phase Four" }) });
+    expect(await prisma.domainReminderEvent.count({ where: { websiteId, cancelledAt: null } })).toBeGreaterThan(0);
+
+    const queued = await post(`/websites/${websiteId}/domain-checks`, {}, cookie);
+    expect(queued.status).toBe(202);
+    expect(domainQueueMock.enqueue).toHaveBeenCalledWith(queued.body.jobId);
+    expect((await get(`/domain-check-jobs/${queued.body.jobId}`, cookie)).body).toMatchObject({ status: "PENDING", check: null });
+    const otherCookie = cookieFrom(await register());
+    expect((await get(`/domain-check-jobs/${queued.body.jobId}`, otherCookie)).status).toBe(404);
+
+    expect((await patch(`/websites/${websiteId}/monitoring-settings`, { domainReminderDays: [30, 7] }, cookie)).status).toBe(200);
+    expect(await prisma.domainReminderEvent.count({ where: { websiteId, cancelledAt: null } })).toBe(3);
+    expect((await patch(`/websites/${websiteId}/monitoring-settings`, { domainReminderDays: [60, 30, 14, 7, 1] }, cookie)).status).toBe(200);
+    expect(await prisma.domainReminderEvent.count({ where: { websiteId, cancelledAt: null } })).toBe(6);
+  });
+
+  it("scopes certificate history, lists certificate details and queues authorized manual inspections", async () => {
+    const cookie = cookieFrom(await register());
+    expect((await get("/certificate-expiration")).status).toBe(401);
+    const created = await post("/websites", {
+      name: "Certificate fixture",
+      rootUrl: "https://tls.integration.example.com/",
+      authorizationAcknowledged: true,
+      authorizationReference: "TLS monitoring authorization",
+      certificateMonitoringEnabled: true,
+    }, cookie);
+    expect(created.status).toBe(201);
+    const websiteId = created.body.website.id as string;
+    const workspaceId = (await prisma.website.findUniqueOrThrow({ where: { id: websiteId }, select: { workspaceId: true } })).workspaceId;
+    const initial = await get("/certificate-expiration?search=tls", cookie);
+    expect(initial.status).toBe(200);
+    expect(initial.body.certificates[0]).toMatchObject({ hostname: "tls.integration.example.com", enabled: true, status: "UNKNOWN", notAfter: null });
+
+    expect((await post(`/websites/${websiteId}/certificate-checks`, {}, undefined)).status).toBe(401);
+    const queued = await post(`/websites/${websiteId}/certificate-checks`, {}, cookie);
+    expect(queued.status).toBe(202);
+    const jobId = queued.body.jobId as string;
+    const job = await prisma.monitoringJob.findUniqueOrThrow({ where: { id: jobId } });
+    expect(job).toMatchObject({ queueName: CERTIFICATE_MONITORING_QUEUE, type: "CERTIFICATE", status: "PENDING", requestedById: expect.any(String) });
+    expect(job.captureConfig).toMatchObject({ version: 1, hostname: "tls.integration.example.com", rootUrl: "https://tls.integration.example.com/" });
+    expect(certificateQueueMock.enqueue).toHaveBeenCalledWith(jobId);
+    expect((await get(`/certificate-check-jobs/${jobId}`, cookie)).body).toMatchObject({ status: "PENDING", check: null });
+    expect((await post(`/websites/${websiteId}/certificate-checks`, {}, cookie)).status).toBe(409);
+
+    const viewer = await register();
+    await prisma.workspaceMembership.create({ data: { workspaceId, userId: viewer.body.user.id, role: "VIEWER" } });
+    expect((await post(`/websites/${websiteId}/certificate-checks`, {}, cookieFrom(viewer))).status).toBe(403);
+    const stranger = cookieFrom(await register());
+    expect((await get(`/websites/${websiteId}/certificate-checks`, stranger)).status).toBe(404);
+    expect((await get(`/certificate-check-jobs/${jobId}`, stranger)).status).toBe(404);
+
+    const checkedAt = new Date();
+    const expiresAt = new Date(checkedAt.getTime() + 120 * 24 * 60 * 60 * 1000);
+    await prisma.monitoringJob.update({ where: { id: jobId }, data: { status: "COMPLETED", finishedAt: checkedAt } });
+    await prisma.certificateCheck.create({ data: {
+      websiteId, monitoringJobId: jobId, hostname: "tls.integration.example.com", status: "VALID", issuer: "CN=Integration CA", subject: "CN=tls.integration.example.com", serialNumber: "AA22",
+      notBefore: new Date(checkedAt.getTime() - 24 * 60 * 60 * 1000), notAfter: expiresAt, fingerprint: "AA:BB:CC", subjectAltNames: ["tls.integration.example.com", "www.tls.integration.example.com"], tlsProtocol: "TLSv1.3", verified: true, checkedAt,
+    } });
+    const populated = await get("/certificate-expiration?search=tls", cookie);
+    expect(populated.body.certificates[0]).toMatchObject({ status: "VALID", issuer: "CN=Integration CA", verified: true, fingerprint: "AA:BB:CC", subjectAltNames: ["tls.integration.example.com", "www.tls.integration.example.com"] });
+    expect(populated.body.certificates[0].daysRemaining).toBe(120);
+    expect((await get(`/websites/${websiteId}/certificate-checks`, cookie)).body.history[0]).toMatchObject({ status: "VALID", tlsProtocol: "TLSv1.3", verified: true });
+    expect((await get(`/certificate-check-jobs/${jobId}`, cookie)).body.check).toMatchObject({ status: "VALID", fingerprint: "AA:BB:CC" });
   });
 
   it("persists a maintenance window and rejects invalid period or timezone", async () => {

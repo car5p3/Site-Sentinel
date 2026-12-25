@@ -55,16 +55,21 @@ jobs:
       - run: npm ci
       - name: Validate development and production Compose configuration
         run: |
-          docker compose --env-file .env.example -f compose.yaml -f compose.dev.yaml config --quiet
-          docker compose --env-file .env.production.example -f compose.yaml -f compose.production.yaml config --quiet
+          docker compose --env-file .env.example -f compose.yaml -f compose.capture.yaml -f compose.dev.yaml config --quiet
+          docker compose --env-file .env.production.example -f compose.yaml -f compose.capture.yaml -f compose.production.yaml config --quiet
           docker compose --env-file .env.test.example -f compose.test.yaml config --quiet
       - name: Start isolated PostgreSQL, Redis and private S3 test infrastructure
         run: docker compose --env-file .env.test.example -f compose.test.yaml up -d --wait --wait-timeout 120
       - run: npm run lint
       - run: npm run typecheck
+      - name: Validate the production Prisma schema
+        working-directory: packages/database
+        run: npx prisma validate
       - name: Apply migrations and verify database constraints
         run: npm run test:integration
       - name: Install Playwright Chromium
         run: npm exec --workspace @sitesentinel/browser -- playwright install --with-deps chromium
       - run: npm test
       - run: npm run build
+      - name: Build production Docker images
+        run: docker compose --env-file .env.production.example -f compose.yaml -f compose.capture.yaml -f compose.production.yaml build web api worker browser egress-proxy caddy migrate backup

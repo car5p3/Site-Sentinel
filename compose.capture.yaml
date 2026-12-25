@@ -1,9 +1,11 @@
 services:
   egress-proxy:
+    user: "1000:1000"
     build:
       context: .
       dockerfile: apps/browser/Dockerfile
-    entrypoint: ["node", "/workspace/apps/browser/dist/proxy-main.js"]
+    entrypoint: ["/usr/local/bin/sitesentinel-proxy-entrypoint"]
+    command: ["node", "/workspace/apps/browser/dist/proxy-main.js"]
     restart: unless-stopped
     init: true
     read_only: true
@@ -34,6 +36,7 @@ services:
     build:
       context: .
       dockerfile: apps/browser/Dockerfile
+      target: browser-runtime
     restart: unless-stopped
     init: true
     read_only: true

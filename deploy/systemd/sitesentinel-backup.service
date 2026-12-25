@@ -1,0 +1,21 @@
+[Unit]
+Description=Encrypted SiteSentinel database, object and configuration backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=sitesentinel
+Group=sitesentinel
+WorkingDirectory=/opt/sitesentinel
+Environment=HOME=/home/sitesentinel
+Environment=SITESENTINEL_ENV_FILE=/opt/sitesentinel/.env.production
+ExecStart=/opt/sitesentinel/scripts/production/backup.sh
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/var/backups/sitesentinel /opt/sitesentinel
+

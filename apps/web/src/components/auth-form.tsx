@@ -74,7 +74,7 @@ export function AuthForm({ mode }: { mode: AuthMode }) {
   return (
     <section className="rounded-2xl border border-line bg-white px-6 py-7 shadow-soft sm:px-8">
       <div className="mb-6">
-        <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-xl bg-[#e9f5f3] text-teal"><ShieldCheck size={19} /></div>
+        <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-lg bg-accent/10 text-accent"><ShieldCheck size={19} /></div>
         <h1 className="text-[23px] font-semibold tracking-[-.035em] text-ink">{title}</h1>
         <p className="mt-1.5 text-[12px] leading-5 text-muted">{description}</p>
       </div>
@@ -88,8 +88,8 @@ export function AuthForm({ mode }: { mode: AuthMode }) {
         {(mode === "login" || mode === "register" || mode === "forgot") && <Field label="Email address" name="email" type="email" autoComplete="email" maxLength={320} required />}
         {(mode === "login" || mode === "register" || mode === "reset") && <PasswordField label={mode === "reset" ? "New password" : "Password"} name="password" autoComplete={mode === "login" ? "current-password" : "new-password"} visible={showPassword} onToggle={() => setShowPassword(value => !value)} />}
         {(mode === "register" || mode === "reset") && <PasswordField label="Confirm password" name="confirmPassword" autoComplete="new-password" visible={showPassword} onToggle={() => setShowPassword(value => !value)} />}
-        {mode === "register" && <label className="flex items-start gap-2.5 text-[11px] leading-4 text-[#526172]"><input className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-[#168c84]" type="checkbox" name="termsAccepted" required /><span>I accept the terms and confirm I’m authorized to monitor the websites I add.</span></label>}
-        <button type="submit" disabled={busy} className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[#147f78] px-4 text-xs font-semibold text-white transition hover:bg-[#106c66] disabled:cursor-not-allowed disabled:opacity-65">
+        {mode === "register" && <label className="flex items-start gap-2.5 text-[11px] leading-4 text-[#526172]"><input className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-blue-600" type="checkbox" name="termsAccepted" required /><span>I accept the terms and confirm I’m authorized to monitor the websites I add.</span></label>}
+        <button type="submit" disabled={busy} className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 text-xs font-semibold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-65">
           {busy ? <LoaderCircle size={15} className="animate-spin" /> : <>{mode === "login" ? "Sign in" : mode === "register" ? "Create account" : mode === "forgot" ? "Send reset link" : "Update password"}<ArrowRight size={14} /></>}
         </button>
       </form> : null}
